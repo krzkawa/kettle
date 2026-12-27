@@ -779,6 +779,89 @@ impl App {
         })
     }
 
+    fn menus(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let model = &mut self.model;
+        let text = |label: &str| {
+            RichText::new(label)
+                .font(theme::regular(13.0))
+                .color(p.rail_muted)
+        };
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.visuals_mut().button_frame = false;
+            ui.menu_button(text("Kettle"), |ui| {
+                if ui.button("Settings").clicked() {
+                    model.go(Page::Settings);
+                }
+                match model.connection {
+                    Connection::SignedOut => {
+                        if ui.button("Sign in").clicked() {
+                            model.go(Page::SignIn);
+                        }
+                    }
+                    _ => {
+                        if ui.button("Sign out").clicked() {
+                            model.send(Command::SignOut);
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button(text("View"), |ui| {
+                for (page, label) in [
+                    (Page::Store, "Store"),
+                    (Page::Library, "Library"),
+                    (Page::Profile, "Community"),
+                    (Page::Friends, "Friends & chat"),
+                    (Page::Downloads, "Downloads"),
+                ] {
+                    if ui.button(label).clicked() {
+                        model.go(page);
+                    }
+                }
+                ui.separator();
+                for (theme, label) in [
+                    (Theme::System, "Match system"),
+                    (Theme::Light, "Light"),
+                    (Theme::Dark, "Dark"),
+                ] {
+                    if ui.radio(model.settings.theme == theme, label).clicked() {
+                        model.settings.theme = theme;
+                        model.save_settings();
+                    }
+                }
+            });
+            ui.menu_button(text("Games"), |ui| {
+                ui.add_enabled_ui(self.shortcut.is_none(), |ui| {
+                    if ui.button("Add a program…").clicked() {
+                        self.shortcut = Some(widgets::pick_file(ui.ctx().clone()));
+                    }
+                });
+                if ui.button("Look for installed games").clicked() {
+                    model.send(Command::RefreshInstalled);
+                }
+                if ui.button("Open library folder").clicked() {
+                    let folder = model.settings.library.to_string_lossy().into_owned();
+                    model.send(Command::Open(folder));
+                }
+            });
+            ui.menu_button(text("Help"), |ui| {
+                for (label, link) in [
+                    ("Kettle on GitHub", "https://github.com/krzkawa/kettle"),
+                    ("Steam Support", "https://help.steampowered.com/"),
+                ] {
+                    if ui.button(label).clicked() {
+                        model.send(Command::Open(link.into()));
+                    }
+                }
+            });
+        });
+    }
+
     fn top_bar(&mut self, ui: &mut Ui) {
         let model = &mut self.model;
         ui.horizontal_centered(|ui| {
@@ -878,7 +961,7 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let mut dismissed = None;
         egui::Area::new(egui::Id::unique("notices"))
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -58.0))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -50.0))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
                 for (index, (text, _)) in self.model.notices.iter().enumerate().rev().take(4) {
@@ -1127,8 +1210,17 @@ impl eframe::App for App {
         }
 
         let p = palette(ui);
+        Panel::top("menus")
+            .exact_size(26.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(p.rail)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .show(ui, |ui| self.menus(ui));
         Panel::top("top bar")
-            .exact_size(56.0)
+            .exact_size(46.0)
             .show_separator_line(false)
             .frame(
                 Frame::new()
@@ -1137,7 +1229,7 @@ impl eframe::App for App {
             )
             .show(ui, |ui| self.top_bar(ui));
         Panel::bottom("bottom bar")
-            .exact_size(42.0)
+            .exact_size(34.0)
             .frame(
                 Frame::new()
                     .fill(p.raised)

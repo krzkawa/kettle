@@ -25,13 +25,13 @@ pub fn primary(ui: &mut Ui, text: &str) -> Response {
         let text = RichText::new(text).font(strong(15.0));
         // Growing space on both sides keeps the label centred in any layout.
         let label = (Atom::grow(), text, Atom::grow());
-        ui.add(Button::new(label).min_size(vec2(108.0, 38.0)))
+        ui.add(Button::new(label).min_size(vec2(108.0, 34.0)))
     })
     .inner
 }
 
 pub fn secondary(ui: &mut Ui, text: &str) -> Response {
-    ui.add(Button::new(text).min_size(vec2(0.0, 38.0)))
+    ui.add(Button::new(text).min_size(vec2(0.0, 34.0)))
 }
 
 pub fn title(ui: &mut Ui, text: &str) {
@@ -170,16 +170,16 @@ fn cover_fit(ui: &Ui, texture: &TextureHandle, rect: Rect, radius: u8) {
         .paint_at(ui, rect);
 }
 
-/// A simple cover in one of a few enamel colours, chosen by app id.
+/// A simple cover in one of a few colours of worn metal, chosen by app id.
 fn drawn_cover(ui: &Ui, rect: Rect, radius: u8, id: u32, name: &str) {
     const COLORS: [(u32, u32); 7] = [
-        (0x1F5D78, 0x2F7C9C),
-        (0x8A2F3B, 0xAB4552),
-        (0x2C6350, 0x3E8069),
-        (0x9A5B13, 0xBD7625),
-        (0x4A4A82, 0x6363A3),
-        (0x6B3F5B, 0x8B5578),
-        (0x3C4A50, 0x54666E),
+        (0x8C3B1B, 0xAE5129),
+        (0x2F5F57, 0x43796F),
+        (0x5B4037, 0x775649),
+        (0x9A6218, 0xBC7E2C),
+        (0x6E2A2A, 0x8F3F3C),
+        (0x44484D, 0x5C6268),
+        (0x6A5A2C, 0x867340),
     ];
     let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
     let mixed = id.wrapping_mul(2_654_435_761);

@@ -3,8 +3,8 @@ use crate::backend::{Command, Connection};
 use crate::theme::{RADIUS, palette, regular, strong};
 use crate::widgets::{self, focus_ring};
 use eframe::egui::{
-    self, Align2, ComboBox, CornerRadius, Frame, Key, Label, Margin, Modifiers, Rect, Response,
-    RichText, Role, ScrollArea, Sense, TextEdit, Ui, WidgetInfo, pos2, vec2,
+    self, Align, Align2, ComboBox, CornerRadius, Frame, Key, Label, Layout, Margin, Modifiers,
+    Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
 use std::collections::BTreeSet;
 
@@ -36,6 +36,9 @@ impl Sort {
         }
     }
 }
+
+/// Height of a line in the game list.
+const ROW: f32 = 26.0;
 
 /// Games matching the search, in order.
 fn select<'a>(
@@ -152,7 +155,7 @@ impl View {
         ScrollArea::vertical()
             .id_salt("game list")
             .auto_shrink(false)
-            .show_rows(ui, 30.0, rows.len(), |ui, range| {
+            .show_rows(ui, ROW, rows.len(), |ui, range| {
                 for row in &rows[range] {
                     match row {
                         Row::Heading { name, count } => {
@@ -190,7 +193,20 @@ impl View {
             } else {
                 format!("Matches ({})", shown.len())
             };
-            widgets::subtitle(ui, &heading);
+            ui.horizontal(|ui| {
+                widgets::subtitle(ui, &heading);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Listed backwards because this row fills from the right.
+                    let sizes = [(190, "Large"), (138, "Medium"), (104, "Small")];
+                    for (width, label) in sizes {
+                        let current = model.settings.cover_width == width;
+                        if ui.selectable_label(current, label).clicked() && !current {
+                            model.settings.cover_width = width;
+                            model.save_settings();
+                        }
+                    }
+                });
+            });
             covers(ui, model, &shown);
         });
     }
@@ -225,7 +241,7 @@ impl View {
 
 fn heading(ui: &mut Ui, name: &str, count: usize, open: bool) -> bool {
     let p = palette(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, name));
     let color = if response.hovered() { p.text } else { p.muted };
     let c = rect.left_center() + vec2(18.0, 0.0);
@@ -270,7 +286,7 @@ fn game_row(ui: &mut Ui, model: &mut Model, id: u32) {
         p.muted
     };
     let selected = model.page == Page::Game(id);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &name));
     let inner = rect.shrink2(vec2(8.0, 0.0));
     if selected {
@@ -280,7 +296,7 @@ fn game_row(ui: &mut Ui, model: &mut Model, id: u32) {
         ui.painter()
             .rect_filled(inner, CornerRadius::same(RADIUS), p.line);
     }
-    let icon = Rect::from_center_size(rect.left_center() + vec2(36.0, 0.0), vec2(22.0, 22.0));
+    let icon = Rect::from_center_size(rect.left_center() + vec2(36.0, 0.0), vec2(19.0, 19.0));
     let url = model.store.get(&id).and_then(|s| s.cover.clone());
     widgets::art(ui, &mut model.images, icon, 4, id, "", url.as_deref());
     let text = Rect::from_min_max(pos2(icon.right() + 9.0, rect.top()), inner.right_bottom());
@@ -338,7 +354,9 @@ fn shelf(ui: &mut Ui, model: &mut Model, games: &[u32]) {
 fn covers(ui: &mut Ui, model: &mut Model, games: &[u32]) {
     const GAP: f32 = 16.0;
     let width = ui.available_width();
-    let columns = ((width + GAP) / (138.0 + GAP)).floor().max(2.0);
+    let columns = ((width + GAP) / (model.settings.cover_width as f32 + GAP))
+        .floor()
+        .max(2.0);
     let cover = (width - GAP * (columns - 1.0)) / columns;
     let size = vec2(cover, cover * 1.5);
     let height = size.y + 44.0;

@@ -385,7 +385,7 @@ impl View {
                                     );
                                 }
                                 let (fill, text) = if message.mine {
-                                    (p.rail, p.rail_text)
+                                    (p.rail_selected, p.rail_text)
                                 } else {
                                     (p.raised, p.text)
                                 };

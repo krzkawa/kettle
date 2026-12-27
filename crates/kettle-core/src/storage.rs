@@ -22,6 +22,8 @@ pub struct Settings {
     /// Runs Windows games on other systems, for example `wine`.
     pub runner: String,
     pub theme: Theme,
+    /// Smallest width of a cover in the library.
+    pub cover_width: u32,
     pub status: Status,
     /// Bytes per second, or 0 for no limit.
     pub speed_limit: u64,
@@ -74,7 +76,8 @@ impl Default for Settings {
             language: "english".into(),
             country: "US".into(),
             runner: String::new(),
-            theme: Theme::System,
+            theme: Theme::Dark,
+            cover_width: 138,
             status: Status::Online,
             speed_limit: 0,
             favourites: BTreeSet::new(),
