@@ -202,6 +202,8 @@ async fn run(request: Request<'_>) -> Result<Installed> {
     fs::create_dir_all(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     library.save(&record)?;
 
+    clear_links(&dir, &record.files, &files)?;
+
     // Compare against what's already there.
     progress.enter(Stage::Checking);
     let missing: Vec<Vec<Job>> = stream::iter(files.clone())
@@ -256,6 +258,7 @@ async fn run(request: Request<'_>) -> Result<Installed> {
     for (_, file) in &files {
         finish(&dir, file)?;
     }
+    verify_links(&dir, &files)?;
     record.files = current;
     record.complete = true;
     library.save(&record)?;
@@ -327,6 +330,46 @@ fn prepare(dir: &Path, depot: u32, file: &File, progress: &Progress) -> Result<V
     Ok(missing)
 }
 
+/// Remove links left by an earlier version, unless this version has the very
+/// same one. Otherwise files meant for a new folder could follow an old link.
+fn clear_links(dir: &Path, known: &BTreeSet<PathBuf>, files: &[(u32, File)]) -> Result<()> {
+    let wanted: HashMap<&Path, &Path> = files
+        .iter()
+        .filter_map(|(_, f)| match &f.kind {
+            Kind::Symlink(target) => Some((f.path.as_path(), target.as_path())),
+            _ => None,
+        })
+        .collect();
+    // Parents sort first, so a link is gone before anything inside it is looked at.
+    for relative in known {
+        let path = dir.join(relative);
+        if parents_are_real(dir, relative)
+            && let Ok(target) = fs::read_link(&path)
+            && wanted.get(relative.as_path()) != Some(&target.as_path())
+        {
+            fs::remove_file(&path)
+                .with_context(|| format!("couldn't remove the old link {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask the system where each link leads, in case the disk treats names in a way
+/// the manifest check didn't foresee. Removes any that lead outside.
+fn verify_links(dir: &Path, files: &[(u32, File)]) -> Result<()> {
+    let root = fs::canonicalize(dir)?;
+    for (_, file) in files {
+        let path = dir.join(&file.path);
+        if matches!(file.kind, Kind::Symlink(_))
+            && fs::canonicalize(&path).is_ok_and(|end| !end.starts_with(&root))
+        {
+            fs::remove_file(&path)?;
+            bail!("{} leads outside the game's folder", file.path.display());
+        }
+    }
+    Ok(())
+}
+
 fn finish(dir: &Path, file: &File) -> Result<()> {
     // Check again: links are created here, after `prepare` looked.
     if !parents_are_real(dir, &file.path) {
@@ -349,6 +392,9 @@ fn finish(dir: &Path, file: &File) -> Result<()> {
             symlink(target, &path)
                 .with_context(|| format!("couldn't create the link {}", path.display()))?;
         } else if file.kind == Kind::File && file.executable {
+            if !fs::symlink_metadata(&path)?.is_file() {
+                bail!("{} is not an ordinary file", path.display());
+            }
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         }
     }
@@ -479,5 +525,64 @@ mod tests {
         link.kind = Kind::Symlink("elsewhere".into());
         assert!(finish(&dir, &link).is_err());
         assert_eq!(fs::read(outside.join("x")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_can_replace_a_link_from_an_older_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (temp.path().join("game"), temp.path().join("outside"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("data")).unwrap();
+        let mut folder = file("data", &[]);
+        folder.kind = Kind::Directory;
+        let wanted = [(1, folder), (1, file("data/x", &[b"x"]))];
+        let known = wanted.iter().map(|(_, f)| f.path.clone()).collect();
+
+        clear_links(&dir, &known, &wanted).unwrap();
+        for (_, file) in &wanted {
+            prepare(&dir, 1, file, &Progress::default()).unwrap();
+        }
+        assert!(fs::symlink_metadata(dir.join("data")).unwrap().is_dir());
+        assert!(!outside.join("x").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_changes_permissions_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (temp.path().join("game"), temp.path().join("outside"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&outside, "x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("run")).unwrap();
+        let mut program = file("run", &[]);
+        program.executable = true;
+        assert!(finish(&dir, &program).is_err());
+        let mode = fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_checked_where_they_really_land() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (temp.path().join("game"), temp.path().join("outside"));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("mine")).unwrap();
+        let link = |path: &str, target: &str| {
+            let mut link = file(path, &[]);
+            link.kind = Kind::Symlink(target.into());
+            (1, link)
+        };
+        let (good, bad) = (link("good", "real"), link("bad", "mine"));
+        finish(&dir, &good.1).unwrap();
+        assert!(verify_links(&dir, &[good]).is_ok());
+        finish(&dir, &bad.1).unwrap();
+        assert!(verify_links(&dir, &[bad]).is_err());
+        assert!(fs::symlink_metadata(dir.join("bad")).is_err());
     }
 }

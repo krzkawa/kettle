@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use steam_vent_proto_steam::content_manifest::{ContentManifestMetadata, ContentManifestPayload};
+use unicode_normalization::UnicodeNormalization;
 
 const PAYLOAD: u32 = 0x71F6_17D0;
 const METADATA: u32 = 0x1F48_12BE;
@@ -155,8 +156,24 @@ pub fn merge(manifests: Vec<(u32, Manifest)>) -> Result<Vec<(u32, File)>> {
 /// Check links as a set. Each can look harmless alone and still lead outside
 /// the install folder by passing through another.
 fn check_links(files: &[(u32, File)]) -> Result<()> {
-    // Windows and macOS ignore case in file names, so compare without it.
-    let key = |path: &Path| path.to_string_lossy().to_lowercase();
+    // Whether two spellings name the same file depends on the disk, so the
+    // links have to be safe either way.
+    follow_links(files, |path| path.to_string_lossy().into_owned())?;
+    follow_links(files, folded)
+}
+
+/// A name with case and accent encoding evened out, as macOS and Windows
+/// compare them.
+fn folded(path: &Path) -> String {
+    path.to_string_lossy()
+        .nfd()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfd()
+        .collect()
+}
+
+fn follow_links(files: &[(u32, File)], key: impl Fn(&Path) -> String) -> Result<()> {
     let links: HashMap<String, &Path> = files
         .iter()
         .filter_map(|(_, f)| match &f.kind {
@@ -167,8 +184,13 @@ fn check_links(files: &[(u32, File)]) -> Result<()> {
     if links.is_empty() {
         return Ok(());
     }
+    let mut seen = HashSet::new();
     for (_, file) in files {
         let shown = file.path.display();
+        let is_link = matches!(file.kind, Kind::Symlink(_));
+        if links.contains_key(&key(&file.path)) && (!is_link || !seen.insert(key(&file.path))) {
+            bail!("refusing {shown}, which has the same name as a link");
+        }
         if file
             .path
             .ancestors()
@@ -423,5 +445,24 @@ mod tests {
             ("lib/libx.so", Some("../lib/libx.so.1")),
         ];
         assert_eq!(merge_links(&links).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn refuses_links_disguised_by_spelling() {
+        // The same name to a Mac: composed and decomposed accents, a long s.
+        for (one, other) in [("\u{e9}/up", "e\u{301}/up"), ("\u{17f}/up", "S/up")] {
+            let target = format!("{other}/..");
+            assert!(merge_links(&[(one, Some("..")), ("out", Some(&target))]).is_err());
+        }
+        // Escapes only where case matters: there `D` is not the link `d`.
+        let links = [
+            ("d", Some("p/q/r")),
+            ("e/up", Some("..")),
+            ("out", Some("D/../e/up/..")),
+        ];
+        assert!(merge_links(&links).is_err());
+        // A link and a file that become one on some systems.
+        assert!(merge_links(&[("Data", Some("x")), ("data", None)]).is_err());
+        assert!(merge_links(&[("Data", None), ("data", None)]).is_ok());
     }
 }
