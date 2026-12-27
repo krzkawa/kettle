@@ -1,0 +1,465 @@
+//! Installing, updating, repairing and resuming games.
+//!
+//! All four are the same operation: compare what's on disk with the current
+//! manifest, chunk by chunk, and download whatever differs.
+
+use super::cdn::Cdn;
+use super::manifest::{self, Chunk, File, Kind};
+use super::{DepotKey, chunk};
+use crate::Os;
+use crate::appinfo::{AppInfo, Depot};
+use crate::library::{Installed, Library, parents_are_real, remove_files};
+use crate::session::Session;
+use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio_util::sync::CancellationToken;
+
+const PARALLEL_DOWNLOADS: usize = 16;
+const PARALLEL_CHECKS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stage {
+    #[default]
+    Preparing,
+    Checking,
+    Downloading,
+    Finishing,
+}
+
+/// Shared with whoever is showing progress.
+#[derive(Debug, Default)]
+pub struct Progress {
+    stage: AtomicU64,
+    /// Bytes on disk that are known good.
+    done: AtomicU64,
+    total: AtomicU64,
+    /// Bytes received over the network.
+    received: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Snapshot {
+    pub stage: Stage,
+    pub done: u64,
+    pub total: u64,
+    pub received: u64,
+}
+
+impl Progress {
+    /// A download part-way through, for showing without a real one.
+    pub fn sample(done: u64, total: u64) -> Self {
+        let progress = Progress::default();
+        progress.enter(Stage::Downloading);
+        progress.done.store(done, Ordering::Relaxed);
+        progress.total.store(total, Ordering::Relaxed);
+        progress
+    }
+
+    fn enter(&self, stage: Stage) {
+        self.stage.store(stage as u64, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            stage: match self.stage.load(Ordering::Relaxed) {
+                0 => Stage::Preparing,
+                1 => Stage::Checking,
+                2 => Stage::Downloading,
+                _ => Stage::Finishing,
+            },
+            done: self.done.load(Ordering::Relaxed),
+            total: self.total.load(Ordering::Relaxed),
+            received: self.received.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub struct Request<'a> {
+    pub session: &'a Session,
+    pub library: &'a Library,
+    pub app: &'a AppInfo,
+    pub os: Os,
+    pub language: &'a str,
+    pub progress: Arc<Progress>,
+    pub cancel: CancellationToken,
+}
+
+/// Bring a game up to date. Returns `None` if it was cancelled; calling again
+/// picks up where it stopped.
+pub async fn install(request: Request<'_>) -> Result<Option<Installed>> {
+    let cancel = request.cancel.clone();
+    tokio::select! {
+        result = run(request) => result.map(Some),
+        () = cancel.cancelled() => Ok(None),
+    }
+}
+
+async fn run(request: Request<'_>) -> Result<Installed> {
+    let Request {
+        session,
+        library,
+        app,
+        os,
+        language,
+        progress,
+        ..
+    } = request;
+    progress.enter(Stage::Preparing);
+
+    let base = app.depots_for(os, language);
+    if base.is_empty() {
+        bail!("{} has nothing to download for {os}", app.name);
+    }
+    // Asking for a key is how we learn which depots this account may use.
+    let mut depots: Vec<Depot> = base
+        .into_iter()
+        .chain(app.dlc_depots_for(os, language))
+        .cloned()
+        .collect();
+    depots.sort_by_key(|d| app.depots.iter().position(|o| o.id == d.id));
+    let keyed: Vec<_> = stream::iter(depots)
+        .map(|depot| {
+            let (session, app) = (session.clone(), app.id);
+            async move {
+                let key = session.depot_key(app, depot.id).await?;
+                anyhow::Ok((depot, key))
+            }
+        })
+        .buffered(PARALLEL_CHECKS)
+        .try_collect()
+        .await?;
+
+    let cdn = Cdn::open(session, app.id).await?;
+    let mut keys: HashMap<u32, DepotKey> = HashMap::new();
+    let mut versions = BTreeMap::new();
+    let mut manifests = Vec::new();
+    for (depot, key) in keyed {
+        let Some(key) = key else {
+            if depot.dlc_app.is_none() {
+                tracing::warn!(depot = depot.id, "this account can't use this depot");
+            }
+            continue;
+        };
+        let (content_app, id) = match (depot.from_app, depot.manifest) {
+            (Some(other), _) => {
+                let source = session.app_info(other).await?;
+                let shared = source.depots.iter().find(|d| d.id == depot.id);
+                (other, shared.and_then(|d| d.manifest))
+            }
+            (None, manifest) => (app.id, manifest),
+        };
+        let Some(id) = id else { continue };
+        manifests.push((
+            depot.id,
+            cdn.manifest(content_app, depot.id, id, &key).await?,
+        ));
+        keys.insert(depot.id, key);
+        versions.insert(depot.id, id);
+    }
+    if keys.is_empty() {
+        bail!(
+            "This account can't download {} for {os}. Is it in your library?",
+            app.name
+        );
+    }
+    let files = manifest::merge(manifests);
+    if files.is_empty() {
+        bail!("{} has no files for {os}", app.name);
+    }
+
+    let previous = library.get(app.id);
+    let folder = library.pick_folder(app.id, &app.install_dir)?;
+    let dir = library.game_dir(&folder)?;
+    let total: u64 = files.iter().map(|(_, f)| f.size).sum();
+    progress.total.store(total, Ordering::Relaxed);
+
+    // Record everything we might write before writing any of it, so that an
+    // interrupted install can still be resumed or removed.
+    let current: BTreeSet<PathBuf> = files.iter().map(|(_, f)| f.path.clone()).collect();
+    let mut record = Installed {
+        id: app.id,
+        name: app.name.clone(),
+        folder,
+        os,
+        language: language.to_owned(),
+        build_id: app.build_id,
+        depots: versions,
+        size: total,
+        complete: false,
+        launch: app.launch_for(os).into_iter().cloned().collect(),
+        files: previous
+            .iter()
+            .flat_map(|p| p.files.iter().cloned())
+            .chain(current.iter().cloned())
+            .collect(),
+    };
+    fs::create_dir_all(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+    library.save(&record)?;
+
+    // Compare against what's already there.
+    progress.enter(Stage::Checking);
+    let missing: Vec<Vec<Job>> = stream::iter(files.clone())
+        .map(|(depot, file)| {
+            let (dir, progress) = (dir.clone(), progress.clone());
+            async move {
+                tokio::task::spawn_blocking(move || prepare(&dir, depot, &file, &progress)).await?
+            }
+        })
+        .buffered(PARALLEL_CHECKS)
+        .try_collect()
+        .await?;
+    let missing: Vec<Job> = missing.into_iter().flatten().collect();
+
+    let needed: u64 = missing.iter().map(|j| u64::from(j.chunk.size)).sum();
+    if let Ok(free) = fs4::available_space(&dir)
+        && free < needed
+    {
+        bail!(
+            "not enough disk space: {} needed, {} free",
+            crate::format_bytes(needed),
+            crate::format_bytes(free)
+        );
+    }
+
+    progress.enter(Stage::Downloading);
+    stream::iter(missing.into_iter().map(Ok))
+        .try_for_each_concurrent(PARALLEL_DOWNLOADS, |job| {
+            let (cdn, progress) = (&cdn, progress.clone());
+            let key = keys[&job.depot];
+            async move {
+                let data = cdn.chunk(job.depot, job.chunk, &key).await?;
+                progress
+                    .received
+                    .fetch_add(job.chunk.compressed.into(), Ordering::Relaxed);
+                let size = data.len() as u64;
+                tokio::task::spawn_blocking(move || {
+                    write_at(&job.path, job.chunk.offset, &data)
+                        .with_context(|| format!("couldn't write {}", job.path.display()))
+                })
+                .await??;
+                progress.done.fetch_add(size, Ordering::Relaxed);
+                anyhow::Ok(())
+            }
+        })
+        .await?;
+
+    progress.enter(Stage::Finishing);
+    for (_, file) in &files {
+        finish(&dir, file)?;
+    }
+    let stale = &record.files - &current;
+    remove_files(&dir, &stale)?;
+    record.files = current;
+    record.complete = true;
+    library.save(&record)?;
+    Ok(record)
+}
+
+struct Job {
+    depot: u32,
+    path: PathBuf,
+    chunk: Chunk,
+}
+
+/// Get a file ready for writing and list the chunks it still needs.
+fn prepare(dir: &Path, depot: u32, file: &File, progress: &Progress) -> Result<Vec<Job>> {
+    if !parents_are_real(dir, &file.path) {
+        bail!("{} would be written through a link", file.path.display());
+    }
+    let path = dir.join(&file.path);
+    match file.kind {
+        Kind::Directory => {
+            fs::create_dir_all(&path)?;
+            return Ok(Vec::new());
+        }
+        Kind::Symlink(_) => return Ok(Vec::new()),
+        Kind::File => {}
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = fs::symlink_metadata(&path).ok();
+    if file.user_config && existing.as_ref().is_some_and(|m| m.is_file()) {
+        progress.done.fetch_add(file.size, Ordering::Relaxed);
+        return Ok(Vec::new());
+    }
+    if existing.as_ref().is_some_and(|m| m.is_symlink()) {
+        fs::remove_file(&path)?;
+    }
+    let had_data = existing.is_some_and(|m| m.is_file() && m.len() > 0);
+    make_writable(&path)?;
+    let mut handle = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("couldn't open {}", path.display()))?;
+    handle.set_len(file.size)?;
+
+    let mut missing = Vec::new();
+    let mut buffer = Vec::new();
+    for chunk in &file.chunks {
+        if had_data {
+            buffer.resize(chunk.size as usize, 0);
+            handle.seek(SeekFrom::Start(chunk.offset))?;
+            handle.read_exact(&mut buffer)?;
+            if chunk::matches(&buffer, &chunk.sha) {
+                progress
+                    .done
+                    .fetch_add(chunk.size.into(), Ordering::Relaxed);
+                continue;
+            }
+        }
+        missing.push(Job {
+            depot,
+            path: path.clone(),
+            chunk: *chunk,
+        });
+    }
+    Ok(missing)
+}
+
+fn finish(dir: &Path, file: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let path = dir.join(&file.path);
+        if let Kind::Symlink(target) = &file.kind {
+            if fs::read_link(&path).is_ok_and(|t| t == *target) {
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
+                fs::remove_file(&path)?;
+            }
+            symlink(target, &path)
+                .with_context(|| format!("couldn't create the link {}", path.display()))?;
+        } else if file.kind == Kind::File && file.executable {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, file);
+    Ok(())
+}
+
+fn make_writable(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.permissions().readonly()
+    {
+        let mut permissions = meta.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn write_at(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha1::{Digest, Sha1};
+
+    fn file(path: &str, parts: &[&[u8]]) -> File {
+        let mut offset = 0;
+        let chunks = parts
+            .iter()
+            .map(|p| {
+                let chunk = Chunk {
+                    sha: Sha1::digest(p).into(),
+                    offset,
+                    size: p.len() as u32,
+                    compressed: 0,
+                };
+                offset += p.len() as u64;
+                chunk
+            })
+            .collect();
+        File {
+            path: path.into(),
+            size: offset,
+            kind: Kind::File,
+            executable: false,
+            user_config: false,
+            chunks,
+        }
+    }
+
+    #[test]
+    fn only_differing_chunks_are_fetched() {
+        let temp = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let wanted = file("a/b", &[b"one", b"two", b"three"]);
+
+        let jobs = prepare(temp.path(), 1, &wanted, &progress).unwrap();
+        assert_eq!(jobs.len(), 3);
+        for (job, data) in jobs.iter().zip([&b"one"[..], b"two", b"three"]) {
+            write_at(&job.path, job.chunk.offset, data).unwrap();
+        }
+        assert!(
+            prepare(temp.path(), 1, &wanted, &progress)
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::write(temp.path().join("a/b"), "oneTWOthreeextra").unwrap();
+        let progress = Progress::default();
+        let jobs = prepare(temp.path(), 1, &wanted, &progress).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].chunk.offset, 3);
+        assert_eq!(progress.snapshot().done, 8);
+        assert_eq!(fs::metadata(temp.path().join("a/b")).unwrap().len(), 11);
+    }
+
+    #[test]
+    fn player_settings_are_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("cfg"), "mine").unwrap();
+        let mut wanted = file("cfg", &[b"default"]);
+        wanted.user_config = true;
+        assert!(
+            prepare(temp.path(), 1, &wanted, &Progress::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(temp.path().join("cfg")).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_writes_through_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (temp.path().join("game"), temp.path().join("outside"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("data")).unwrap();
+        assert!(prepare(&dir, 1, &file("data/x", &[b"x"]), &Progress::default()).is_err());
+
+        fs::write(outside.join("target"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.join("target"), dir.join("y")).unwrap();
+        prepare(&dir, 1, &file("y", &[b"new"]), &Progress::default()).unwrap();
+        assert_eq!(fs::read(outside.join("target")).unwrap(), b"keep");
+    }
+}

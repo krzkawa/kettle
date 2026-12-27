@@ -1,0 +1,24 @@
+[package]
+name = "kettle"
+description = "An unofficial Steam client for macOS, Windows and Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kettle-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+futures-executor = "0.3"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+qrcode.workspace = true
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+open = "5"
+rfd = "0.15"
+dirs = "6"
+sha1 = "0.10"
+hex = "0.4"

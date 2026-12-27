@@ -1,0 +1,15 @@
+[package]
+name = "kettle-cli"
+description = "Kettle on the command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kettle-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+qrcode.workspace = true
+clap = { version = "4", features = ["derive"] }
