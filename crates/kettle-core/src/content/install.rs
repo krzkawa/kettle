@@ -168,7 +168,7 @@ async fn run(request: Request<'_>) -> Result<Installed> {
             app.name
         );
     }
-    let files = manifest::merge(manifests);
+    let files = manifest::merge(manifests)?;
     if files.is_empty() {
         bail!("{} has no files for {os}", app.name);
     }
@@ -250,11 +250,12 @@ async fn run(request: Request<'_>) -> Result<Installed> {
         .await?;
 
     progress.enter(Stage::Finishing);
+    // Old files go first, so no link from a previous version is left to follow.
+    let stale = &record.files - &current;
+    remove_files(&dir, &stale)?;
     for (_, file) in &files {
         finish(&dir, file)?;
     }
-    let stale = &record.files - &current;
-    remove_files(&dir, &stale)?;
     record.files = current;
     record.complete = true;
     library.save(&record)?;
@@ -327,6 +328,10 @@ fn prepare(dir: &Path, depot: u32, file: &File, progress: &Progress) -> Result<V
 }
 
 fn finish(dir: &Path, file: &File) -> Result<()> {
+    // Check again: links are created here, after `prepare` looked.
+    if !parents_are_real(dir, &file.path) {
+        bail!("{} would be written through a link", file.path.display());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -347,8 +352,6 @@ fn finish(dir: &Path, file: &File) -> Result<()> {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         }
     }
-    #[cfg(not(unix))]
-    let _ = (dir, file);
     Ok(())
 }
 
@@ -461,5 +464,20 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("target"), dir.join("y")).unwrap();
         prepare(&dir, 1, &file("y", &[b"new"]), &Progress::default()).unwrap();
         assert_eq!(fs::read(outside.join("target")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_creates_a_link_through_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (temp.path().join("game"), temp.path().join("outside"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("data")).unwrap();
+        let mut link = file("data/x", &[]);
+        link.kind = Kind::Symlink("elsewhere".into());
+        assert!(finish(&dir, &link).is_err());
+        assert_eq!(fs::read(outside.join("x")).unwrap(), b"keep");
     }
 }

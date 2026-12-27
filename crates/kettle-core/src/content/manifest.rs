@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use protobuf::Message;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use steam_vent_proto_steam::content_manifest::{ContentManifestMetadata, ContentManifestPayload};
@@ -14,6 +14,8 @@ const PAYLOAD: u32 = 0x71F6_17D0;
 const METADATA: u32 = 0x1F48_12BE;
 const END: u32 = 0x32C4_15AB;
 const MAX_MANIFEST: u64 = 1 << 30;
+/// How many links in a row to follow, as on Linux.
+const MAX_LINKS: u32 = 40;
 
 const FLAG_USER_CONFIG: u32 = 1 | 2;
 const FLAG_EXECUTABLE: u32 = 32 | 128;
@@ -54,18 +56,19 @@ pub struct Chunk {
 
 impl Manifest {
     /// Parse a manifest as served by the content servers (a zip with one entry).
-    pub fn from_zip(data: &[u8], key: &DepotKey) -> Result<Self> {
+    pub fn from_zip(data: &[u8], key: &DepotKey, depot: u32, id: u64) -> Result<Self> {
         let mut raw = Vec::new();
         zip::ZipArchive::new(Cursor::new(data))?
             .by_index(0)?
             .take(MAX_MANIFEST)
             .read_to_end(&mut raw)?;
-        Self::parse(&raw, key)
+        Self::parse(&raw, key, depot, id)
     }
 
-    pub fn parse(mut raw: &[u8], key: &DepotKey) -> Result<Self> {
+    /// `depot` and `id` are what was asked for; anything else is refused.
+    pub fn parse(mut raw: &[u8], key: &DepotKey, depot: u32, id: u64) -> Result<Self> {
         let mut payload = None;
-        let mut encrypted = false;
+        let mut metadata = None;
         while let Some(magic) = take_u32(&mut raw) {
             if magic == END {
                 break;
@@ -77,15 +80,17 @@ impl Manifest {
             raw = rest;
             match magic {
                 PAYLOAD => payload = Some(ContentManifestPayload::parse_from_bytes(section)?),
-                METADATA => {
-                    encrypted =
-                        ContentManifestMetadata::parse_from_bytes(section)?.filenames_encrypted();
-                }
+                METADATA => metadata = Some(ContentManifestMetadata::parse_from_bytes(section)?),
                 _ => {} // The signature, or something newer.
             }
         }
 
         let payload = payload.context("manifest lists no files")?;
+        let metadata = metadata.context("manifest doesn't say what it is for")?;
+        if (metadata.depot_id(), metadata.gid_manifest()) != (depot, id) {
+            bail!("content server sent the wrong manifest");
+        }
+        let encrypted = metadata.filenames_encrypted();
         let mut files = Vec::with_capacity(payload.mappings.len());
         for entry in &payload.mappings {
             let decode = |name: &str| {
@@ -134,7 +139,7 @@ impl Manifest {
 }
 
 /// Merge depots into one file list. Later depots replace earlier files.
-pub fn merge(manifests: Vec<(u32, Manifest)>) -> Vec<(u32, File)> {
+pub fn merge(manifests: Vec<(u32, Manifest)>) -> Result<Vec<(u32, File)>> {
     let mut seen = HashSet::new();
     let mut files: Vec<_> = manifests
         .into_iter()
@@ -143,7 +148,64 @@ pub fn merge(manifests: Vec<(u32, Manifest)>) -> Vec<(u32, File)> {
         .filter(|(_, f)| seen.insert(f.path.clone()))
         .collect();
     files.sort_by(|a, b| a.1.path.cmp(&b.1.path));
-    files
+    check_links(&files)?;
+    Ok(files)
+}
+
+/// Check links as a set. Each can look harmless alone and still lead outside
+/// the install folder by passing through another.
+fn check_links(files: &[(u32, File)]) -> Result<()> {
+    // Windows and macOS ignore case in file names, so compare without it.
+    let key = |path: &Path| path.to_string_lossy().to_lowercase();
+    let links: HashMap<String, &Path> = files
+        .iter()
+        .filter_map(|(_, f)| match &f.kind {
+            Kind::Symlink(target) => Some((key(&f.path), target.as_path())),
+            _ => None,
+        })
+        .collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    for (_, file) in files {
+        let shown = file.path.display();
+        if file
+            .path
+            .ancestors()
+            .skip(1)
+            .any(|p| links.contains_key(&key(p)))
+        {
+            bail!("refusing {shown}, which is placed inside a link");
+        }
+        let Kind::Symlink(target) = &file.kind else {
+            continue;
+        };
+        // Follow the link the way the system would.
+        let mut at = file.path.parent().unwrap_or(Path::new("")).to_owned();
+        let mut ahead: VecDeque<Component> = target.components().collect();
+        let mut followed = 0;
+        while let Some(part) = ahead.pop_front() {
+            match part {
+                Component::Normal(name) => {
+                    at.push(name);
+                    if let Some(next) = links.get(&key(&at)) {
+                        followed += 1;
+                        if followed > MAX_LINKS {
+                            bail!("refusing {shown}, a link that never ends");
+                        }
+                        at.pop();
+                        for part in next.components().rev() {
+                            ahead.push_front(part);
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir if at.pop() => {}
+                _ => bail!("refusing {shown}, a link that leaves the install folder"),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn take_u32(raw: &mut &[u8]) -> Option<u32> {
@@ -228,6 +290,8 @@ mod tests {
         .unwrap();
         let metadata = ContentManifestMetadata {
             filenames_encrypted: Some(true),
+            depot_id: Some(1),
+            gid_manifest: Some(2),
             ..Default::default()
         }
         .write_to_bytes()
@@ -252,7 +316,7 @@ mod tests {
             cb_compressed: Some(4),
             ..Default::default()
         }];
-        let manifest = Manifest::parse(&build(vec![mapping("bin", 64), file]), &KEY).unwrap();
+        let manifest = Manifest::parse(&build(vec![mapping("bin", 64), file]), &KEY, 1, 2).unwrap();
         assert_eq!(manifest.files[0].kind, Kind::Directory);
         let game = &manifest.files[1];
         assert_eq!(game.path, Path::new("bin").join("game"));
@@ -272,7 +336,7 @@ mod tests {
         ] {
             assert!(safe_path(bad).is_err(), "{bad:?} was accepted");
         }
-        assert!(Manifest::parse(&build(vec![mapping("..\\..\\x", 0)]), &KEY).is_err());
+        assert!(Manifest::parse(&build(vec![mapping("..\\..\\x", 0)]), &KEY, 1, 2).is_err());
         assert_eq!(safe_path("./a//b").unwrap(), Path::new("a").join("b"));
     }
 
@@ -296,19 +360,68 @@ mod tests {
             ..Default::default()
         }];
         let raw = build(vec![file]);
-        assert!(Manifest::parse(&raw, &KEY).is_err());
-        assert!(Manifest::parse(&raw[..20], &KEY).is_err());
-        assert!(Manifest::parse(&[], &KEY).is_err());
+        assert!(Manifest::parse(&raw, &KEY, 1, 2).is_err());
+        assert!(Manifest::parse(&raw[..20], &KEY, 1, 2).is_err());
+        assert!(Manifest::parse(&[], &KEY, 1, 2).is_err());
     }
 
     #[test]
     fn later_depots_win() {
-        let one = Manifest::parse(&build(vec![mapping("a", 0), mapping("b", 0)]), &KEY).unwrap();
-        let two = Manifest::parse(&build(vec![mapping("b", 0)]), &KEY).unwrap();
+        let one =
+            Manifest::parse(&build(vec![mapping("a", 0), mapping("b", 0)]), &KEY, 1, 2).unwrap();
+        let two = Manifest::parse(&build(vec![mapping("b", 0)]), &KEY, 1, 2).unwrap();
         let owners: Vec<_> = merge(vec![(1, one), (2, two)])
+            .unwrap()
             .into_iter()
             .map(|(depot, f)| (depot, f.path.display().to_string()))
             .collect();
         assert_eq!(owners, [(1, "a".into()), (2, "b".into())]);
+    }
+
+    #[test]
+    fn refuses_a_manifest_for_something_else() {
+        let raw = build(vec![mapping("a", 0)]);
+        assert!(Manifest::parse(&raw, &KEY, 1, 2).is_ok());
+        assert!(Manifest::parse(&raw, &KEY, 1, 3).is_err());
+        assert!(Manifest::parse(&raw, &KEY, 9, 2).is_err());
+    }
+
+    fn merge_links(entries: &[(&str, Option<&str>)]) -> Result<Vec<(u32, File)>> {
+        let files = entries
+            .iter()
+            .map(|(path, target)| File {
+                path: path.into(),
+                size: 0,
+                kind: target.map_or(Kind::File, |t| Kind::Symlink(t.into())),
+                executable: false,
+                user_config: false,
+                chunks: Vec::new(),
+            })
+            .collect();
+        merge(vec![(1, Manifest { files })])
+    }
+
+    #[test]
+    fn refuses_chains_of_links_that_escape() {
+        // `d/up` is the root itself, so going up from it leaves the folder.
+        assert!(merge_links(&[("d/up", Some("..")), ("out", Some("d/up/.."))]).is_err());
+        assert!(merge_links(&[("d/up", Some("..")), ("out", Some("D/UP/.."))]).is_err());
+        // Something placed inside a link.
+        assert!(merge_links(&[("a", Some("b")), ("a/file", None)]).is_err());
+        assert!(merge_links(&[("a", Some("b")), ("a/link", Some("c"))]).is_err());
+        // Links that never arrive anywhere.
+        assert!(merge_links(&[("a", Some("b")), ("b", Some("a"))]).is_err());
+    }
+
+    #[test]
+    fn allows_the_links_in_a_mac_framework() {
+        let links = [
+            ("F.framework/F", Some("Versions/Current/F")),
+            ("F.framework/Resources", Some("Versions/Current/Resources")),
+            ("F.framework/Versions/A/F", None),
+            ("F.framework/Versions/Current", Some("A")),
+            ("lib/libx.so", Some("../lib/libx.so.1")),
+        ];
+        assert_eq!(merge_links(&links).unwrap().len(), 5);
     }
 }

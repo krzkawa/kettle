@@ -52,9 +52,11 @@ impl Cdn {
             .await?;
         let path = format!("depot/{depot}/manifest/{manifest}/5/{code}");
         let key = *key;
-        self.fetch(depot, &path, move |data| Manifest::from_zip(&data, &key))
-            .await
-            .with_context(|| format!("couldn't get the file list for depot {depot}"))
+        self.fetch(depot, &path, move |data| {
+            Manifest::from_zip(&data, &key, depot, manifest)
+        })
+        .await
+        .with_context(|| format!("couldn't get the file list for depot {depot}"))
     }
 
     pub async fn chunk(&self, depot: u32, chunk: Chunk, key: &DepotKey) -> Result<Vec<u8>> {
