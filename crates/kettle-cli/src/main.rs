@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use kettle_core::appinfo::PUBLIC;
 use kettle_core::auth::{self, Credentials};
 use kettle_core::content::install::{self, Progress, Stage};
 use kettle_core::{
@@ -42,6 +43,9 @@ enum Command {
         /// Which version to download: windows, macos or linux.
         #[arg(long)]
         os: Option<String>,
+        /// A beta branch to install instead of the public version.
+        #[arg(long)]
+        branch: Option<String>,
         #[command(flatten)]
         place: Place,
     },
@@ -139,11 +143,28 @@ async fn main() -> Result<()> {
             println!("{} ({}), build {}", info.name, info.kind, info.build_id);
             for os in info.platforms(&settings.language) {
                 let depots = info.depots_for(os, &settings.language);
-                let size = depots.iter().map(|d| d.size).sum();
+                let size = info.size_on(os, &settings.language, PUBLIC);
                 println!("  {os}: {} depots, {}", depots.len(), format_bytes(size));
                 for option in info.launch_for(os) {
                     println!("    runs {} {}", option.executable, option.arguments);
                 }
+            }
+            for branch in info.branches.iter().filter(|b| b.name != PUBLIC) {
+                let lock = if branch.needs_password {
+                    " (password)"
+                } else {
+                    ""
+                };
+                println!("  branch {}{lock} {}", branch.name, branch.description);
+            }
+            if !info.dlc.is_empty() {
+                println!("  {} DLC", info.dlc.len());
+            }
+            if let Ok(players) = store::players_now(&http, app).await {
+                println!("  {players} playing now");
+            }
+            for item in store::news(&http, app).await?.iter().take(3) {
+                println!("  news: {}", item.title);
             }
         }
         Command::Search { term } => {
@@ -157,7 +178,12 @@ async fn main() -> Result<()> {
                 println!("{:>8}  {price:>10}  {}", item.id, item.name);
             }
         }
-        Command::Install { app, os, place } => {
+        Command::Install {
+            app,
+            os,
+            branch,
+            place,
+        } => {
             let os = match os {
                 Some(name) => Os::parse(&name).context("--os is windows, macos or linux")?,
                 None => Os::current(),
@@ -180,6 +206,8 @@ async fn main() -> Result<()> {
                 app: &info,
                 os,
                 language: &settings.language,
+                branch: branch.as_deref().unwrap_or(settings.branch(app)),
+                speed_limit: settings.speed_limit,
                 progress,
                 cancel,
             })
@@ -215,7 +243,7 @@ async fn main() -> Result<()> {
                 &library.game_dir(&game.folder)?,
                 game.os,
                 option,
-                &settings.runner,
+                settings.runner_for(app),
                 extra,
             )?;
             println!("{} exited: {}", game.name, child.wait().await?);

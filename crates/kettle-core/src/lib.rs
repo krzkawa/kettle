@@ -2,6 +2,7 @@
 
 pub mod appinfo;
 pub mod auth;
+pub mod community;
 pub mod content;
 pub mod kv;
 pub mod launch;

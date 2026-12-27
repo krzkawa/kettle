@@ -54,6 +54,24 @@ pub fn start(
         .with_context(|| format!("couldn't start {}", program.display()))
 }
 
+/// Start a program from outside Steam.
+pub fn start_shortcut(program: &Path, extra: &str) -> Result<Child> {
+    let runs = if program.is_dir() && program.extension().is_some_and(|e| e == "app") {
+        bundle_program(program)?
+    } else {
+        program.to_owned()
+    };
+    let mut command = Command::new(&runs);
+    if let Some(folder) = program.parent().filter(|p| p.is_dir()) {
+        command.current_dir(folder);
+    }
+    command
+        .args(split_arguments(extra))
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("couldn't start {}", program.display()))
+}
+
 /// The link that makes the official client start a game.
 pub fn official_link(app: u32) -> String {
     format!("steam://rungameid/{app}")
@@ -131,6 +149,14 @@ mod tests {
         assert!(child.wait().await.unwrap().success());
         let out = std::fs::read_to_string(temp.path().join("out")).unwrap();
         assert_eq!(out.trim(), "42 -a b c");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runs_programs_from_outside_steam() {
+        let mut child = start_shortcut(Path::new("/bin/sh"), "-c \"exit 3\"").unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(3));
+        assert!(start_shortcut(Path::new("/nowhere/x"), "").is_err());
     }
 
     #[test]

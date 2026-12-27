@@ -2,6 +2,8 @@ pub mod downloads;
 pub mod friends;
 pub mod game;
 pub mod library;
+pub mod profile;
+pub mod properties;
 pub mod settings;
 pub mod sign_in;
 pub mod store;

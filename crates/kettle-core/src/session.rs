@@ -2,7 +2,9 @@
 
 use crate::appinfo::AppInfo;
 use crate::auth::Credentials;
+use crate::community::{self, GroupMessage};
 use crate::content::DepotKey;
+use crate::storage::Status;
 use anyhow::{Context, Result, bail};
 use futures_util::{Stream, StreamExt, stream};
 use std::future::ready;
@@ -10,6 +12,7 @@ use std::io::Read;
 use std::pin::pin;
 use std::time::Duration;
 use steam_vent::{Connection, ConnectionError, ConnectionTrait, EResult, LoginError, ServerList};
+use steam_vent_proto_steam::steammessages_chat_steamclient::CChatRoom_IncomingChatMessage_Notification;
 use steam_vent_proto_steam::steammessages_clientserver::{
     CMsgClientGamesPlayed, cmsg_client_games_played::GamePlayed,
 };
@@ -26,8 +29,8 @@ const CHAT_TEXT: i32 = 1;
 
 #[derive(Clone)]
 pub struct Session {
-    connection: Connection,
-    http: reqwest::Client,
+    pub(crate) connection: Connection,
+    pub(crate) http: reqwest::Client,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,10 +77,13 @@ pub enum Event {
     Friends {
         ids: Vec<u64>,
         removed: Vec<u64>,
+        /// People who have asked to be friends.
+        requests: Vec<u64>,
         full: bool,
     },
     Personas(Vec<Persona>),
     Message(ChatMessage),
+    GroupMessage(GroupMessage),
     Disconnected(String),
 }
 
@@ -241,14 +247,20 @@ impl Session {
         Ok(Some(key))
     }
 
-    pub async fn manifest_code(&self, app: u32, depot: u32, manifest: u64) -> Result<u64> {
+    pub async fn manifest_code(
+        &self,
+        app: u32,
+        depot: u32,
+        manifest: u64,
+        branch: &str,
+    ) -> Result<u64> {
         let response = self
             .connection
             .service_method(CContentServerDirectory_GetManifestRequestCode_Request {
                 app_id: Some(app),
                 depot_id: Some(depot),
                 manifest_id: Some(manifest),
-                app_branch: Some("public".into()),
+                app_branch: Some(branch.into()),
                 ..Default::default()
             })
             .await?;
@@ -323,11 +335,16 @@ impl Session {
         }
     }
 
-    pub async fn set_online(&self, online: bool) -> Result<()> {
+    pub async fn set_status(&self, status: Status) -> Result<()> {
         Ok(self
             .connection
             .send(CMsgClientChangeStatus {
-                persona_state: Some(u32::from(online)),
+                persona_state: Some(match status {
+                    Status::Offline => 0,
+                    Status::Online => 1,
+                    Status::Away => 3,
+                    Status::Invisible => 7,
+                }),
                 persona_set_by_user: Some(true),
                 ..Default::default()
             })
@@ -427,6 +444,9 @@ impl Session {
         let messages = self
             .connection
             .on_notification::<CFriendMessages_IncomingMessage_Notification>();
+        let groups = self
+            .connection
+            .on_notification::<CChatRoom_IncomingChatMessage_Notification>();
         let logged_off = self.connection.on::<CMsgClientLoggedOff>();
 
         // Steam sends the friends list right after sign-in, often before
@@ -450,6 +470,9 @@ impl Session {
                 .boxed(),
             messages
                 .filter_map(move |m| ready(m.ok().and_then(|m| incoming(&m, me))))
+                .boxed(),
+            groups
+                .filter_map(|m| ready(m.ok().and_then(|m| community::group_message(&m))))
                 .boxed(),
             logged_off
                 .filter_map(async |m| {
@@ -506,20 +529,25 @@ pub fn is_rejected(error: &anyhow::Error) -> bool {
 }
 
 fn friends_event(list: &CMsgClientFriendsList) -> Event {
+    const ASKED_US: u32 = 2;
     const FRIEND: u32 = 3;
-    // Groups share this list; individual accounts have type 1.
-    let is_person = |id: u64| (id >> 52) & 0xF == 1;
-    let (ids, removed) = list
-        .friends
-        .iter()
-        .filter(|f| is_person(f.ulfriendid()))
-        .partition::<Vec<_>, _>(|f| f.efriendrelationship() == FRIEND);
-    let ids_of = |list: Vec<&cmsg_client_friends_list::Friend>| {
-        list.iter().map(|f| f.ulfriendid()).collect()
-    };
+    let (mut ids, mut requests, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+    for entry in &list.friends {
+        let id = entry.ulfriendid();
+        // Groups share this list; individual accounts have type 1.
+        if (id >> 52) & 0xF != 1 {
+            continue;
+        }
+        match entry.efriendrelationship() {
+            FRIEND => ids.push(id),
+            ASKED_US => requests.push(id),
+            _ => removed.push(id),
+        }
+    }
     Event::Friends {
-        ids: ids_of(ids),
-        removed: ids_of(removed),
+        ids,
+        removed,
+        requests,
         full: !list.bincremental(),
     }
 }
@@ -578,14 +606,22 @@ mod tests {
             friends: vec![
                 friend(person, 3),
                 friend(person + 1, 2),
+                friend(person + 2, 0),
                 friend(0x0170_0000_0000_0001, 3),
             ],
             ..Default::default()
         };
-        let Event::Friends { ids, removed, full } = friends_event(&list) else {
+        let Event::Friends {
+            ids,
+            removed,
+            requests,
+            full,
+        } = friends_event(&list)
+        else {
             panic!("wrong event");
         };
-        assert_eq!((ids, removed, full), (vec![person], vec![person + 1], true));
+        assert_eq!((ids, requests), (vec![person], vec![person + 1]));
+        assert_eq!((removed, full), (vec![person + 2], true));
     }
 
     #[test]

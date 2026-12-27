@@ -67,7 +67,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, form: &mut Form) {
             model.send(Command::CancelSignIn);
             form.qr_requested = false;
             form.qr = None;
-            model.page = Page::Store;
+            model.go(Page::Store);
         }
     });
 }

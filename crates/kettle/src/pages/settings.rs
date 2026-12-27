@@ -95,7 +95,7 @@ impl View {
         // Text fields save when you leave them; everything else right away.
         if model.settings != self.saved && ui.memory(|m| m.focused().is_none()) {
             self.saved = model.settings.clone();
-            model.send(Command::SaveSettings(self.saved.clone()));
+            model.save_settings();
         }
     }
 
@@ -107,7 +107,7 @@ impl View {
             let busy = model.downloads.iter().any(|d| d.busy());
             ui.add_enabled_ui(!busy && self.picked.is_none(), |ui| {
                 if secondary(ui, "Change…").clicked() {
-                    self.picked = Some(pick_folder(ui.ctx().clone()));
+                    self.picked = Some(widgets::pick_folder(ui.ctx().clone()));
                 }
             });
         });
@@ -151,6 +151,22 @@ impl View {
             "Two letters, such as US or PL. Sets the currency for prices.",
         );
 
+        ui.add_space(8.0);
+        ui.label("Download speed");
+        let label = |limit: u64| match limit {
+            0 => "No limit".to_owned(),
+            limit => format!("Up to {}/s", kettle_core::format_bytes(limit)),
+        };
+        ComboBox::from_id_salt("speed")
+            .selected_text(label(model.settings.speed_limit))
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for limit in [0, 1, 2, 5, 10, 25, 50, 100].map(|mb| mb * 1_000_000) {
+                    ui.selectable_value(&mut model.settings.speed_limit, limit, label(limit));
+                }
+            });
+        muted(ui, "Applies to downloads you start from now on.");
+
         if Os::current() != Os::Windows {
             ui.add_space(8.0);
             ui.label("Compatibility command for Windows games");
@@ -178,30 +194,13 @@ fn account(ui: &mut Ui, model: &mut Model) {
         }
         Connection::Online { account, .. } | Connection::Offline { account, .. } => {
             ui.label(format!("Signed in as {account}"));
-            ui.checkbox(
-                &mut model.settings.appear_online,
-                "Show me as online to friends",
+            muted(
+                ui,
+                "Change how you appear to friends from the menu at the top right.",
             );
             if secondary(ui, "Sign out").clicked() {
                 model.send(Command::SignOut);
             }
         }
     }
-}
-
-/// The system's folder window blocks, so it gets its own thread. macOS insists
-/// on creating it from the main thread, which the async version handles.
-fn pick_folder(ctx: eframe::egui::Context) -> mpsc::Receiver<PathBuf> {
-    let (sender, receiver) = mpsc::channel();
-    let dialog = rfd::AsyncFileDialog::new()
-        .set_title("Choose a library folder")
-        .pick_folder();
-    std::thread::spawn(move || {
-        if let Some(folder) = futures_executor::block_on(dialog) {
-            let _ = sender.send(folder.path().to_owned());
-        }
-        drop(sender);
-        ctx.request_repaint();
-    });
-    receiver
 }

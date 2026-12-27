@@ -1,8 +1,8 @@
-use crate::app::{Download, DownloadState, Model, Page, scroll_page};
+use crate::app::{Download, DownloadState, Model, Page, Speed, scroll_page};
 use crate::backend::Command;
 use crate::theme::{RADIUS, palette, strong};
 use crate::widgets;
-use eframe::egui::{Align, Label, Layout, RichText, Sense, Ui, vec2};
+use eframe::egui::{Align, Label, Layout, Rect, RichText, Role, Sense, Ui, WidgetInfo, pos2, vec2};
 use kettle_core::content::install::Stage;
 use kettle_core::{Os, format_bytes};
 
@@ -57,6 +57,7 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
             );
             return;
         }
+        graph(ui, model);
         let mut commands = Vec::new();
         let mut open = None;
         let mut clear = None;
@@ -130,9 +131,53 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
             model.downloads.retain(|d| d.app != app);
         }
         if let Some(app) = open {
-            model.page = Page::Game(app);
+            model.go(Page::Game(app));
         }
     });
+}
+
+/// Speed over the last minute or so of the current download.
+fn graph(ui: &mut Ui, model: &Model) {
+    let current = model
+        .downloads
+        .iter()
+        .find(|d| d.state == DownloadState::Active);
+    let Some(speed) = current.map(|d| &d.speed) else {
+        return;
+    };
+    let p = palette(ui);
+    let peak = speed.history.iter().copied().fold(0.0, f64::max);
+    ui.horizontal(|ui| {
+        let now = format!("{}/s", format_bytes(speed.bytes_per_second as u64));
+        widgets::fact(ui, "Speed", &now);
+        widgets::fact(ui, "Fastest", &format!("{}/s", format_bytes(peak as u64)));
+        let limit = match model.settings.speed_limit {
+            0 => "None".to_owned(),
+            limit => format!("{}/s", format_bytes(limit)),
+        };
+        widgets::fact(ui, "Limit", &limit);
+    });
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+    response.widget_info(|| {
+        WidgetInfo::labeled(Role::Image, true, "Download speed over the last minute")
+    });
+    ui.painter().rect_filled(rect, RADIUS, p.sunken);
+    if speed.history.len() > 1 && peak > 0.0 {
+        let step = rect.width() / (Speed::READINGS - 1) as f32;
+        // The newest reading sits at the right edge.
+        let first = rect.right() - step * (speed.history.len() - 1) as f32;
+        let bar = p.good.gamma_multiply(0.55);
+        for (i, value) in speed.history.iter().enumerate() {
+            let height = (value / peak) as f32 * (rect.height() - 12.0);
+            let x = first + step * i as f32;
+            let column = Rect::from_min_max(
+                pos2((x - step + 1.0).max(rect.left()), rect.bottom() - height),
+                pos2(x, rect.bottom()),
+            );
+            ui.painter().rect_filled(column, 0, bar);
+        }
+    }
+    ui.add_space(20.0);
 }
 
 #[cfg(test)]

@@ -2,32 +2,42 @@ use crate::Options;
 use crate::backend::{Backend, Command, Connection, DownloadResult, SignInStep, Update};
 use crate::demo;
 use crate::images::Images;
-use crate::pages::{downloads, friends, game, library, settings, sign_in, store};
+use crate::pages::{
+    downloads, friends, game, library, profile, properties, settings, sign_in, store,
+};
 use crate::theme::{self, PAGE_MARGIN, palette, strong};
 use crate::widgets::{self, focus_ring};
 use anyhow::Result;
 use eframe::egui::{
     self, Align, Align2, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modal, Panel,
-    Rect, RichText, Role, ScrollArea, Sense, ThemePreference, Ui, WidgetInfo, pos2, vec2,
+    RichText, Role, ScrollArea, Sense, Stroke, ThemePreference, Ui, WidgetInfo, pos2, vec2,
+};
+use kettle_core::community::{
+    self, Achievement, CloudFile, FriendsWhoPlay, Group, GroupMessage, WorkshopItem,
 };
 use kettle_core::content::install::{Progress, Snapshot};
 use kettle_core::library::{Installed, SteamInstall};
 use kettle_core::session::{ChatMessage, Event, Persona, Presence};
-use kettle_core::storage::Theme;
-use kettle_core::store::{Section, StoreItem};
+use kettle_core::storage::{Status, Theme};
+use kettle_core::store::{News, Section, StoreItem};
 use kettle_core::{AppInfo, Os, Settings};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    Library,
     Store,
+    /// A store page.
+    Product(u32),
+    Library,
+    /// A game in the library.
+    Game(u32),
+    Profile,
     Friends,
     Downloads,
     Settings,
-    Game(u32),
     SignIn,
 }
 
@@ -41,11 +51,13 @@ pub struct Game {
     pub ours: Option<Installed>,
     pub steam: Option<SteamInstall>,
     pub update_available: bool,
+    /// Added by the player from outside Steam.
+    pub shortcut: bool,
 }
 
 impl Game {
     pub fn installed(&self) -> bool {
-        self.steam.is_some() || self.ours.as_ref().is_some_and(|o| o.complete)
+        self.shortcut || self.steam.is_some() || self.ours.as_ref().is_some_and(|o| o.complete)
     }
 }
 
@@ -71,9 +83,13 @@ pub enum DownloadState {
 pub struct Speed {
     pub last: Option<(Instant, u64)>,
     pub bytes_per_second: f64,
+    /// Recent readings for the graph, oldest first.
+    pub history: VecDeque<f64>,
 }
 
 impl Speed {
+    pub const READINGS: usize = 120;
+
     fn sample(&mut self, now: Instant, received: u64) {
         let Some((then, before)) = self.last else {
             self.last = Some((now, received));
@@ -90,6 +106,10 @@ impl Speed {
             self.bytes_per_second * 0.7 + current * 0.3
         };
         self.last = Some((now, received));
+        self.history.push_back(current);
+        if self.history.len() > Self::READINGS {
+            self.history.pop_front();
+        }
     }
 }
 
@@ -106,6 +126,7 @@ impl Download {
 /// Everything the screens show.
 pub struct Model {
     pub page: Page,
+    history: Vec<Page>,
     pub connection: Connection,
     pub settings: Settings,
     pub games: BTreeMap<u32, Game>,
@@ -116,21 +137,49 @@ pub struct Model {
     pub sections: Option<Vec<Section>>,
     pub store_error: Option<String>,
     pub found: Option<(String, Vec<u32>)>,
+    pub achievement_lists: HashMap<u32, Vec<Achievement>>,
+    pub who_plays: HashMap<u32, FriendsWhoPlay>,
+    pub news: HashMap<u32, Vec<News>>,
+    pub players: HashMap<u32, u32>,
+    pub cloud: HashMap<u32, Vec<CloudFile>>,
+    pub workshop: HashMap<u32, Workshop>,
+    pub wishlist: Option<Vec<u32>>,
     pub friends: HashMap<u64, Persona>,
+    /// People who aren't friends: us, group members and those asking.
+    pub others: HashMap<u64, Persona>,
+    pub requests: Vec<u64>,
+    pub nicknames: HashMap<u64, String>,
+    pub groups: Vec<Group>,
+    pub group_chats: HashMap<(u64, u64), Vec<GroupMessage>>,
     pub chats: HashMap<u64, Vec<ChatMessage>>,
     pub unread: HashMap<u64, u32>,
     pub downloads: Vec<Download>,
     pub running: Vec<u32>,
     pub notices: Vec<(String, Instant)>,
     pub confirm_uninstall: Option<u32>,
+    /// The game whose properties window is open.
+    pub properties: Option<u32>,
+    pub new_collection: String,
     /// What has already been asked for, so screens can ask every frame.
     requested: HashSet<Request>,
     pub commands: Vec<Command>,
     pub images: Images,
 }
 
+#[derive(Default)]
+pub struct Workshop {
+    pub popular: Vec<WorkshopItem>,
+    pub subscribed: Vec<WorkshopItem>,
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum Request {
+    Extras(u32),
+    Workshop(u32),
+    Wishlist,
+    Groups,
+    GroupHistory(u64, u64),
+    Person(u64),
     Details(u32),
     StoreItem(u32),
     StoreFront,
@@ -140,6 +189,36 @@ enum Request {
 impl Model {
     pub fn send(&mut self, command: Command) {
         self.commands.push(command);
+    }
+
+    /// Go to a page, remembering this one for Back.
+    pub fn go(&mut self, page: Page) {
+        if page != self.page {
+            self.history.push(self.page);
+            self.page = page;
+        }
+    }
+
+    pub fn back(&mut self) {
+        if let Some(page) = self.history.pop() {
+            self.page = page;
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub fn save_settings(&mut self) {
+        let settings = Box::new(self.settings.clone());
+        self.send(Command::SaveSettings(settings));
+    }
+
+    pub fn my_id(&self) -> Option<u64> {
+        match self.connection {
+            Connection::Online { steam_id, .. } => Some(steam_id),
+            _ => None,
+        }
     }
 
     pub fn online(&self) -> bool {
@@ -152,6 +231,50 @@ impl Model {
         }
         if !self.store.contains_key(&app) && self.requested.insert(Request::StoreItem(app)) {
             self.send(Command::StoreItems(vec![app]));
+        }
+    }
+
+    pub fn need_extras(&mut self, app: u32) {
+        if self.requested.insert(Request::Extras(app)) {
+            let owned = self.games.get(&app).is_some_and(|g| g.owned);
+            self.send(Command::AppExtras { app, owned });
+        }
+    }
+
+    pub fn need_items(&mut self, apps: &[u32]) {
+        let missing: Vec<u32> = apps
+            .iter()
+            .copied()
+            .filter(|a| !self.store.contains_key(a))
+            .filter(|a| self.requested.insert(Request::StoreItem(*a)))
+            .collect();
+        if !missing.is_empty() {
+            self.send(Command::StoreItems(missing));
+        }
+    }
+
+    pub fn need_workshop(&mut self, app: u32) {
+        if self.online() && self.requested.insert(Request::Workshop(app)) {
+            let search = String::new();
+            self.send(Command::Workshop { app, search });
+        }
+    }
+
+    pub fn need_wishlist(&mut self) {
+        if self.online() && self.requested.insert(Request::Wishlist) {
+            self.send(Command::Wishlist);
+        }
+    }
+
+    pub fn need_groups(&mut self) {
+        if self.online() && self.requested.insert(Request::Groups) {
+            self.send(Command::Groups);
+        }
+    }
+
+    pub fn need_group_history(&mut self, group: u64, channel: u64) {
+        if self.online() && self.requested.insert(Request::GroupHistory(group, channel)) {
+            self.send(Command::GroupHistory { group, channel });
         }
     }
 
@@ -195,6 +318,26 @@ impl Model {
             .copied()
     }
 
+    /// Whether what's installed isn't what the player should have.
+    pub fn needs_update(&self, app: u32) -> bool {
+        self.games.get(&app).is_some_and(|g| {
+            let ours = g.ours.as_ref().filter(|o| o.complete);
+            ours.is_some_and(|o| g.update_available || o.branch != self.settings.branch(app))
+        })
+    }
+
+    /// Keep the library in step with the programs in the settings.
+    pub fn sync_shortcuts(&mut self) {
+        let shortcuts = self.settings.shortcuts.clone();
+        self.games
+            .retain(|id, g| !g.shortcut || shortcuts.contains_key(id));
+        for (id, shortcut) in shortcuts {
+            let game = self.game(id, &shortcut.name);
+            game.name = shortcut.name;
+            game.shortcut = true;
+        }
+    }
+
     pub fn notify(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.notices.retain(|(t, _)| *t != text);
@@ -214,7 +357,7 @@ impl Model {
 
     fn sign_out(&mut self) {
         self.games
-            .retain(|_, g| g.ours.is_some() || g.steam.is_some());
+            .retain(|_, g| g.ours.is_some() || g.steam.is_some() || g.shortcut);
         for game in self.games.values_mut() {
             game.owned = false;
             game.minutes_played = 0;
@@ -225,9 +368,21 @@ impl Model {
         self.chats.clear();
         self.unread.clear();
         self.achievements.clear();
+        self.achievement_lists.clear();
+        self.who_plays.clear();
+        self.cloud.clear();
+        self.workshop.clear();
+        self.wishlist = None;
+        self.others.clear();
+        self.requests.clear();
+        self.nicknames.clear();
+        self.groups.clear();
+        self.group_chats.clear();
         self.requested.clear();
+        self.history.clear();
+        self.properties = None;
         // Browsing the store works without an account, so don't interrupt it.
-        if self.page != Page::Store {
+        if !matches!(self.page, Page::Store | Page::Product(_)) {
             self.page = Page::SignIn;
         }
     }
@@ -291,7 +446,7 @@ impl Model {
                     game.steam = Some(installed);
                 }
                 self.games
-                    .retain(|_, g| g.owned || g.ours.is_some() || g.steam.is_some());
+                    .retain(|_, g| g.owned || g.ours.is_some() || g.steam.is_some() || g.shortcut);
             }
             Update::Outdated(app) => {
                 if let Some(game) = self.games.get_mut(&app) {
@@ -301,6 +456,65 @@ impl Model {
             Update::Details { app, info } => {
                 self.details.insert(app, *info);
             }
+            Update::AchievementList { app, list } => {
+                self.achievement_lists.insert(app, list);
+            }
+            Update::WhoPlays { app, friends } => {
+                self.who_plays.insert(app, friends);
+            }
+            Update::News { app, items } => {
+                self.news.insert(app, items);
+            }
+            Update::PlayersNow { app, count } => {
+                self.players.insert(app, count);
+            }
+            Update::CloudFiles { app, files } => {
+                self.cloud.insert(app, files);
+            }
+            Update::Wishlist(apps) => self.wishlist = Some(apps),
+            Update::Workshop {
+                app,
+                popular,
+                subscribed,
+            } => {
+                let workshop = Workshop {
+                    popular,
+                    subscribed,
+                };
+                self.workshop.insert(app, workshop);
+            }
+            Update::WorkshopChanged {
+                app,
+                item,
+                subscribed,
+            } => {
+                let Some(workshop) = self.workshop.get_mut(&app) else {
+                    return;
+                };
+                if !subscribed {
+                    workshop.subscribed.retain(|i| i.id != item);
+                } else if let Some(found) = workshop.popular.iter().find(|i| i.id == item) {
+                    workshop.subscribed.push(found.clone());
+                }
+            }
+            Update::Groups(groups) => self.groups = groups,
+            Update::GroupHistory {
+                group,
+                channel,
+                messages,
+            } => {
+                for message in &messages {
+                    self.need_person(message.sender);
+                }
+                let chat = self.group_chats.entry((group, channel)).or_default();
+                let newer = std::mem::replace(chat, messages);
+                for message in newer {
+                    if !chat.contains(&message) {
+                        chat.push(message);
+                    }
+                }
+            }
+            Update::Nicknames(names) => self.nicknames = names,
             Update::Achievements {
                 app,
                 unlocked,
@@ -361,8 +575,14 @@ impl Model {
 
     fn social(&mut self, event: Event, open_chat: Option<u64>) {
         match event {
-            Event::Friends { ids, removed, full } => {
+            Event::Friends {
+                ids,
+                removed,
+                requests,
+                full,
+            } => {
                 if full {
+                    self.requests.clear();
                     self.friends.retain(|id, _| ids.contains(id));
                 }
                 for id in ids {
@@ -373,19 +593,35 @@ impl Model {
                 }
                 for id in removed {
                     self.friends.remove(&id);
+                    self.requests.retain(|r| *r != id);
+                }
+                self.requests.retain(|r| !self.friends.contains_key(r));
+                for id in requests {
+                    if !self.requests.contains(&id) {
+                        self.requests.push(id);
+                    }
                 }
             }
             Event::Personas(personas) => {
                 for new in personas {
-                    // Steam also describes people who aren't friends, such as us.
-                    if let Some(known) = self.friends.get_mut(&new.steam_id) {
-                        // Partial updates leave out what hasn't changed.
-                        *known = Persona {
-                            name: new.name.or(known.name.take()),
-                            avatar: new.avatar.or(known.avatar.take()),
-                            ..new
-                        };
-                    }
+                    let known = match self.friends.get_mut(&new.steam_id) {
+                        Some(friend) => friend,
+                        None => self.others.entry(new.steam_id).or_default(),
+                    };
+                    // Partial updates leave out what hasn't changed.
+                    *known = Persona {
+                        name: new.name.or(known.name.take()),
+                        avatar: new.avatar.or(known.avatar.take()),
+                        ..new
+                    };
+                }
+            }
+            Event::GroupMessage(message) => {
+                self.need_person(message.sender);
+                let key = (message.group, message.channel);
+                let chat = self.group_chats.entry(key).or_default();
+                if !chat.contains(&message) {
+                    chat.push(message);
                 }
             }
             Event::Message(message) => {
@@ -401,20 +637,32 @@ impl Model {
         }
     }
 
-    pub fn friend_name(&self, friend: u64) -> String {
-        self.friends
-            .get(&friend)
-            .and_then(|f| f.name.clone())
+    pub fn person(&self, id: u64) -> Option<&Persona> {
+        self.friends.get(&id).or_else(|| self.others.get(&id))
+    }
+
+    pub fn need_person(&mut self, id: u64) {
+        if self.person(id).is_none() && self.requested.insert(Request::Person(id)) {
+            self.send(Command::People(vec![id]));
+        }
+    }
+
+    pub fn friend_name(&self, id: u64) -> String {
+        self.nicknames
+            .get(&id)
+            .cloned()
+            .or_else(|| self.person(id)?.name.clone())
             .unwrap_or_else(|| "Someone".into())
     }
 }
 
 /// The same message can arrive from history, live, and as an echo.
 fn add_message(chat: &mut Vec<ChatMessage>, message: ChatMessage) {
-    let known = chat.iter().rev().take(80).any(|m| {
-        (m.time, m.ordinal, m.mine) == (message.time, message.ordinal, message.mine)
-            && m.text == message.text
-    });
+    let known = chat
+        .iter()
+        .rev()
+        .take(80)
+        .any(|m| community::same_message(m, &message));
     if !known {
         chat.push(message);
     }
@@ -428,7 +676,9 @@ pub struct App {
     library: library::View,
     store: store::View,
     friends: friends::View,
-    game: game::View,
+    profile: profile::View,
+    properties: properties::View,
+    shortcut: Option<mpsc::Receiver<PathBuf>>,
     settings: settings::View,
     icon: egui::TextureHandle,
     options: Options,
@@ -472,10 +722,26 @@ impl App {
             running: Vec::new(),
             notices: Vec::new(),
             confirm_uninstall: None,
+            properties: None,
+            new_collection: String::new(),
+            history: Vec::new(),
+            achievement_lists: HashMap::new(),
+            who_plays: HashMap::new(),
+            news: HashMap::new(),
+            players: HashMap::new(),
+            cloud: HashMap::new(),
+            workshop: HashMap::new(),
+            wishlist: None,
+            others: HashMap::new(),
+            requests: Vec::new(),
+            nicknames: HashMap::new(),
+            groups: Vec::new(),
+            group_chats: HashMap::new(),
             requested: HashSet::new(),
             commands: Vec::new(),
             images,
         };
+        model.sync_shortcuts();
         let mut sign_in = sign_in::Form::default();
         let mut friends = friends::View::default();
         if options.demo {
@@ -486,8 +752,9 @@ impl App {
                 options.page.as_deref(),
             );
         }
-        if !options.demo && options.page.as_deref() == Some("store") {
-            model.page = Page::Store;
+        if let Some(page) = options.page.as_deref().filter(|_| !options.demo) {
+            let app = page.strip_prefix("app:").and_then(|id| id.parse().ok());
+            model.page = app.map_or(Page::Store, Page::Product);
         }
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?;
         let icon = egui::ColorImage::from_rgba_unmultiplied(
@@ -503,68 +770,100 @@ impl App {
             library: library::View::default(),
             store: store::View::default(),
             friends,
-            game: game::View::default(),
+            profile: profile::View::default(),
+            properties: properties::View::default(),
+            shortcut: None,
             icon: ctx.load_texture("icon", icon, egui::TextureOptions::LINEAR),
             options,
             started: Instant::now(),
         })
     }
 
-    fn rail(&mut self, ui: &mut Ui) {
-        let p = palette(ui);
-        ui.horizontal(|ui| {
-            ui.add(egui::Image::from_texture(&self.icon).fit_to_exact_size(vec2(30.0, 30.0)));
-            ui.label(
-                RichText::new("Kettle")
-                    .font(strong(19.0))
-                    .color(p.rail_text),
-            );
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let model = &mut self.model;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add(egui::Image::from_texture(&self.icon).fit_to_exact_size(vec2(28.0, 28.0)));
+            ui.add_space(4.0);
+            if back_button(ui, model.can_go_back()) {
+                model.back();
+            }
+            ui.add_space(6.0);
+            for (page, label, inside) in [
+                (Page::Store, "Store", matches!(model.page, Page::Product(_))),
+                (
+                    Page::Library,
+                    "Library",
+                    matches!(model.page, Page::Game(_)),
+                ),
+                (Page::Profile, "Community", false),
+            ] {
+                if tab(ui, label, inside || model.page == page) {
+                    model.go(page);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                account(ui, model)
+            });
         });
-        ui.add_space(22.0);
+    }
 
-        let active = self.model.downloads.iter().filter(|d| d.busy()).count();
-        let unread: u32 = self.model.unread.values().sum();
-        for (page, label, badge) in [
-            (Page::Library, "Library", 0),
-            (Page::Store, "Store", 0),
-            (Page::Friends, "Friends", unread as usize),
-            (Page::Downloads, "Downloads", active),
-            (Page::Settings, "Settings", 0),
-        ] {
-            let selected = self.model.page == page
-                || (page == Page::Library && matches!(self.model.page, Page::Game(_)));
-            if rail_item(ui, label, badge, selected) {
-                self.model.page = page;
+    fn bottom_bar(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        match self.shortcut.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(program)) => {
+                self.shortcut = None;
+                let name = program
+                    .file_stem()
+                    .map_or("Program".into(), |n| n.to_string_lossy().into_owned());
+                let id = self.model.settings.add_shortcut(&name, program);
+                self.model.sync_shortcuts();
+                self.model.save_settings();
+                self.model.go(Page::Game(id));
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.shortcut = None,
+            _ => {}
         }
-
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            let small =
-                |text: &str, color| RichText::new(text).font(theme::regular(12.5)).color(color);
-            match self.model.connection.clone() {
-                Connection::SignedOut => {
-                    if self.model.page != Page::SignIn && rail_item(ui, "Sign in", 0, false) {
-                        self.model.page = Page::SignIn;
-                    }
+        let model = &mut self.model;
+        ui.horizontal_centered(|ui| {
+            ui.add_enabled_ui(self.shortcut.is_none(), |ui| {
+                if quiet_button(ui, "+ Add a program", 0).clicked() {
+                    self.shortcut = Some(widgets::pick_file(ui.ctx().clone()));
                 }
-                Connection::Connecting { .. } => {
-                    ui.label(small("Connecting to Steam…", p.rail_muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let unread: u32 = model.unread.values().sum();
+                let waiting = unread as usize + model.requests.len();
+                if quiet_button(ui, "Friends & chat", waiting).clicked() {
+                    model.go(Page::Friends);
                 }
-                Connection::Online { account, .. } => {
-                    let text = if self.model.settings.appear_online {
-                        "Online"
-                    } else {
-                        "Appearing offline"
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let active = model
+                        .downloads
+                        .iter()
+                        .find(|d| d.state == DownloadState::Active)
+                        .map(|d| (d.name.clone(), d.snapshot()));
+                    let text = match &active {
+                        Some((name, now)) => {
+                            let percent = now.done * 100 / now.total.max(1);
+                            format!("Downloading {name} ({percent}%)")
+                        }
+                        None => "Downloads".into(),
                     };
-                    ui.label(small(text, p.rail_muted));
-                    ui.add(egui::Label::new(RichText::new(account).color(p.rail_text)).truncate());
-                }
-                Connection::Offline { account, reason } => {
-                    ui.label(small("Offline, retrying…", p.rail_muted))
-                        .on_hover_text(reason);
-                    ui.add(egui::Label::new(RichText::new(account).color(p.rail_text)).truncate());
-                }
-            }
+                    let width = ui.available_width();
+                    ui.add_space(((width - 260.0) / 2.0).max(0.0));
+                    if quiet_button(ui, &text, 0).clicked() {
+                        model.go(Page::Downloads);
+                    }
+                    if let Some((_, now)) = active {
+                        let (rect, _) = ui.allocate_exact_size(vec2(90.0, 5.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 2, p.line);
+                        let mut filled = rect;
+                        filled.set_width(90.0 * now.done as f32 / now.total.max(1) as f32);
+                        ui.painter().rect_filled(filled, 2, p.flame);
+                    }
+                });
+            });
         });
     }
 
@@ -579,7 +878,7 @@ impl App {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let mut dismissed = None;
         egui::Area::new(egui::Id::unique("notices"))
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -58.0))
             .show(ui.ctx(), |ui| {
                 ui.set_width(340.0);
                 for (index, (text, _)) in self.model.notices.iter().enumerate().rev().take(4) {
@@ -658,50 +957,144 @@ impl SaveImage for Option<image::RgbaImage> {
     }
 }
 
-fn rail_item(ui: &mut Ui, label: &str, badge: usize, selected: bool) -> bool {
+fn back_button(ui: &mut Ui, enabled: bool) -> bool {
     let p = palette(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 34.0), sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Back"));
+    let color = match (enabled, response.hovered()) {
+        (false, _) => p.rail_muted.gamma_multiply(0.35),
+        (true, true) => p.rail_text,
+        (true, false) => p.rail_muted,
+    };
+    let c = rect.center();
+    let tip = [c + vec2(3.0, -7.0), c + vec2(-4.0, 0.0), c + vec2(3.0, 7.0)];
+    ui.painter().line(tip.into(), Stroke::new(2.0, color));
+    focus_ring(ui, &response, theme::RADIUS);
+    response.clicked()
+}
+
+fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let p = palette(ui);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), strong(16.0), p.rail_text);
+    let size = vec2(galley.size().x + 28.0, 38.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
     let radius = CornerRadius::same(theme::RADIUS);
     if selected {
         ui.painter().rect_filled(rect, radius, p.rail_selected);
     } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, radius, p.rail_selected.gamma_multiply(0.45));
+        let fill = p.rail_selected.gamma_multiply(0.45);
+        ui.painter().rect_filled(rect, radius, fill);
     }
-    let (font, color) = if selected {
-        (strong(15.0), p.rail_text)
-    } else {
-        (theme::regular(15.0), p.rail_muted)
-    };
+    let color = if selected { p.rail_text } else { p.rail_muted };
     ui.painter().text(
-        rect.left_center() + vec2(12.0, 0.0),
-        Align2::LEFT_CENTER,
+        rect.center(),
+        Align2::CENTER_CENTER,
         label,
-        font,
+        strong(16.0),
         color,
     );
-    if badge > 0 {
-        let center = rect.right_center() - vec2(18.0, 0.0);
-        let text = badge.min(99).to_string();
-        let width = 14.0 + 7.0 * text.len() as f32;
-        ui.painter().rect_filled(
-            Rect::from_center_size(center, vec2(width, 19.0)),
-            CornerRadius::same(9),
-            p.flame,
-        );
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            text,
-            strong(12.0),
-            p.on_flame,
-        );
-    }
     focus_ring(ui, &response, theme::RADIUS);
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+/// A text button for the bottom bar, with an optional count.
+fn quiet_button(ui: &mut Ui, label: &str, badge: usize) -> egui::Response {
+    let p = palette(ui);
+    let text = RichText::new(label)
+        .font(theme::regular(13.5))
+        .color(p.muted);
+    let response = ui.add(egui::Button::new(text).frame_when_inactive(false));
+    if badge > 0 {
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 18.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(9), p.flame);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            badge.min(99),
+            strong(12.0),
+            p.on_flame,
+        );
+    }
+    response
+}
+
+/// Who's signed in, with a menu for everything about the account.
+fn account(ui: &mut Ui, model: &mut Model) {
+    let p = palette(ui);
+    let text = |text: &str| RichText::new(text).color(p.rail_text);
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+        ] {
+            state.weak_bg_fill = p.rail_selected;
+            state.bg_stroke = Stroke::NONE;
+        }
+        let (name, note) = match &model.connection {
+            Connection::SignedOut => {
+                if model.page != Page::SignIn && ui.button(text("Sign in")).clicked() {
+                    model.go(Page::SignIn);
+                }
+                if ui.button(text("Settings")).clicked() {
+                    model.go(Page::Settings);
+                }
+                return;
+            }
+            Connection::Connecting { account } => (account.clone(), "Connecting…".to_owned()),
+            Connection::Online { account, steam_id } => {
+                let name = model.person(*steam_id).and_then(|m| m.name.clone());
+                (name.unwrap_or_else(|| account.clone()), String::new())
+            }
+            Connection::Offline { account, .. } => (account.clone(), "Offline".to_owned()),
+        };
+        let label = if name.is_empty() { "Account" } else { &name };
+        ui.menu_button(text(label), |ui| {
+            ui.set_min_width(190.0);
+            if ui.button("View my profile").clicked() {
+                model.go(Page::Profile);
+            }
+            if ui.button("Settings").clicked() {
+                model.go(Page::Settings);
+            }
+            ui.separator();
+            for (status, label) in [
+                (Status::Online, "Online"),
+                (Status::Away, "Away"),
+                (Status::Invisible, "Invisible"),
+                (Status::Offline, "Offline"),
+            ] {
+                if ui.radio(model.settings.status == status, label).clicked() {
+                    model.settings.status = status;
+                    model.save_settings();
+                }
+            }
+            ui.separator();
+            if ui.button("Sign out").clicked() {
+                model.send(Command::SignOut);
+            }
+        });
+        if !note.is_empty() {
+            ui.label(
+                RichText::new(note)
+                    .font(theme::regular(13.0))
+                    .color(p.rail_muted),
+            );
+        }
+    });
 }
 
 impl eframe::App for App {
@@ -734,40 +1127,57 @@ impl eframe::App for App {
         }
 
         let p = palette(ui);
-        Panel::left("rail")
-            .exact_size(196.0)
-            .resizable(false)
+        Panel::top("top bar")
+            .exact_size(56.0)
             .show_separator_line(false)
-            .frame(Frame::new().fill(p.rail).inner_margin(Margin {
-                left: 14,
-                right: 14,
-                top: 20,
-                bottom: 16,
-            }))
-            .show(ui, |ui| self.rail(ui));
+            .frame(
+                Frame::new()
+                    .fill(p.rail)
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
+        Panel::bottom("bottom bar")
+            .exact_size(42.0)
+            .frame(
+                Frame::new()
+                    .fill(p.raised)
+                    .inner_margin(Margin::symmetric(12, 0)),
+            )
+            .show(ui, |ui| self.bottom_bar(ui));
+
+        if matches!(self.model.page, Page::Library | Page::Game(_)) {
+            Panel::left("game list")
+                .default_size(264.0)
+                .size_range(200.0..=420.0)
+                .frame(Frame::new().fill(p.sunken))
+                .show(ui, |ui| self.library.sidebar(ui, &mut self.model));
+        }
 
         let page = Frame::new().fill(p.surface);
         CentralPanel::default().frame(page).show(ui, |ui| {
             let model = &mut self.model;
             match model.page {
-                Page::Library => self.library.show(ui, model),
+                Page::Library => self.library.home(ui, model),
                 Page::Store => self.store.show(ui, model),
+                Page::Product(app) => self.store.product(ui, model, app),
                 Page::Friends => self.friends.show(ui, model),
                 Page::Downloads => downloads::show(ui, model),
                 Page::Settings => self.settings.show(ui, model),
-                Page::Game(app) => self.game.show(ui, model, app),
+                Page::Game(app) => game::show(ui, model, app),
+                Page::Profile => self.profile.show(ui, model),
                 Page::SignIn => sign_in::show(ui, model, &mut self.sign_in),
             }
         });
+        self.properties.show(ui, &mut self.model);
         self.confirm(ui);
         self.notices(ui);
 
-        if matches!(self.model.page, Page::Game(_))
-            && self.model.confirm_uninstall.is_none()
+        if self.model.confirm_uninstall.is_none()
+            && self.model.properties.is_none()
             && ctx.input(|i| i.key_pressed(Key::Escape))
             && ctx.memory(|m| m.focused().is_none())
         {
-            self.model.page = Page::Library;
+            self.model.back();
         }
         for command in self.model.commands.drain(..) {
             if let Some(backend) = &self.backend {

@@ -1,10 +1,11 @@
 //! Settings on disk, and the sign-in token in the system's password store.
 
+use crate::appinfo::PUBLIC;
 use crate::auth::Credentials;
 use crate::write_atomically;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 const KEYRING_SERVICE: &str = "kettle-steam-client";
@@ -21,9 +22,38 @@ pub struct Settings {
     /// Runs Windows games on other systems, for example `wine`.
     pub runner: String,
     pub theme: Theme,
-    pub appear_online: bool,
+    pub status: Status,
+    /// Bytes per second, or 0 for no limit.
+    pub speed_limit: u64,
+    pub favourites: BTreeSet<u32>,
+    pub hidden: BTreeSet<u32>,
+    /// The player's own groups of games.
+    pub collections: BTreeMap<String, BTreeSet<u32>>,
+    /// Chosen branch by app id, where it isn't the public one.
+    pub branches: BTreeMap<u32, String>,
+    /// Compatibility command by app id, where it differs from `runner`.
+    pub runners: BTreeMap<u32, String>,
+    /// Programs from outside Steam.
+    pub shortcuts: BTreeMap<u32, Shortcut>,
     /// Extra launch arguments by app id.
     pub arguments: BTreeMap<u32, String>,
+}
+
+/// How the player appears to friends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    Online,
+    Away,
+    Invisible,
+    Offline,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shortcut {
+    pub name: String,
+    pub program: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -45,7 +75,14 @@ impl Default for Settings {
             country: "US".into(),
             runner: String::new(),
             theme: Theme::System,
-            appear_online: true,
+            status: Status::Online,
+            speed_limit: 0,
+            favourites: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            collections: BTreeMap::new(),
+            branches: BTreeMap::new(),
+            runners: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
             arguments: BTreeMap::new(),
         }
     }
@@ -59,6 +96,24 @@ fn settings_path() -> Result<PathBuf> {
 }
 
 impl Settings {
+    pub fn branch(&self, app: u32) -> &str {
+        self.branches.get(&app).map_or(PUBLIC, String::as_str)
+    }
+
+    pub fn runner_for(&self, app: u32) -> &str {
+        self.runners.get(&app).unwrap_or(&self.runner).trim()
+    }
+
+    /// Add a program from outside Steam and return its id. These ids have the
+    /// top bit set, which no Steam app does.
+    pub fn add_shortcut(&mut self, name: &str, program: PathBuf) -> u32 {
+        const FIRST: u32 = 1 << 31;
+        let id = self.shortcuts.keys().last().map_or(FIRST, |id| id + 1);
+        let name = name.to_owned();
+        self.shortcuts.insert(id, Shortcut { name, program });
+        id
+    }
+
     /// Missing or unreadable settings fall back to the defaults.
     pub fn load() -> Self {
         settings_path()
@@ -105,5 +160,18 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"language":"polish"}"#).unwrap();
         assert_eq!(settings.language, "polish");
         assert_eq!(settings.country, Settings::default().country);
+    }
+
+    #[test]
+    fn shortcuts_get_their_own_ids() {
+        let mut settings = Settings::default();
+        let first = settings.add_shortcut("One", "/bin/one".into());
+        let second = settings.add_shortcut("Two", "/bin/two".into());
+        assert!(first >= 1 << 31 && second != first);
+        let saved = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Settings>(&saved).unwrap(),
+            settings
+        );
     }
 }

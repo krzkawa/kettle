@@ -44,11 +44,12 @@ impl Cdn {
         content_app: u32,
         depot: u32,
         manifest: u64,
+        branch: &str,
         key: &DepotKey,
     ) -> Result<Manifest> {
         let code = self
             .session
-            .manifest_code(content_app, depot, manifest)
+            .manifest_code(content_app, depot, manifest, branch)
             .await?;
         let path = format!("depot/{depot}/manifest/{manifest}/5/{code}");
         let key = *key;

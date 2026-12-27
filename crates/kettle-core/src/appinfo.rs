@@ -4,6 +4,7 @@ use crate::kv::{self, Table, Value};
 use crate::platform::Os;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// "Steamworks Common Redistributables": Windows installers shared by many games.
 const REDISTRIBUTABLES_APP: u32 = 228980;
@@ -15,9 +16,31 @@ pub struct AppInfo {
     pub kind: String,
     pub install_dir: String,
     pub build_id: u32,
+    pub branches: Vec<Branch>,
+    pub dlc: Vec<u32>,
     pub depots: Vec<Depot>,
     pub launch: Vec<LaunchOption>,
 }
+
+/// A version of a game that can be chosen, such as a beta.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Branch {
+    pub name: String,
+    pub description: String,
+    pub build_id: u32,
+    pub needs_password: bool,
+}
+
+/// One depot's content on one branch.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Build {
+    pub manifest: u64,
+    pub size: u64,
+    pub download_size: u64,
+}
+
+/// The branch everyone gets unless they choose another.
+pub const PUBLIC: &str = "public";
 
 #[derive(Debug, Clone, Default)]
 pub struct Depot {
@@ -26,10 +49,7 @@ pub struct Depot {
     pub arch: Option<String>,
     pub language: Option<String>,
     pub dlc_app: Option<u32>,
-    /// The manifest on the public branch.
-    pub manifest: Option<u64>,
-    pub size: u64,
-    pub download_size: u64,
+    pub builds: BTreeMap<String, Build>,
     /// The depot's content is published by another app.
     pub from_app: Option<u32>,
 }
@@ -70,6 +90,24 @@ impl AppInfo {
             build_id: depots
                 .and_then(|d| d.table("branches")?.table("public")?.number("buildid"))
                 .unwrap_or_default(),
+            branches: depots
+                .and_then(|d| d.table("branches"))
+                .into_iter()
+                .flat_map(Table::tables)
+                .map(|(name, table)| Branch {
+                    name: name.to_owned(),
+                    description: table.text("description").unwrap_or_default().to_owned(),
+                    build_id: table.number("buildid").unwrap_or_default(),
+                    needs_password: table.flag("pwdrequired"),
+                })
+                .collect(),
+            dlc: root
+                .table("extended")
+                .and_then(|e| e.text("listofdlc"))
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|id| id.trim().parse().ok())
+                .collect(),
             depots: depots
                 .into_iter()
                 .flat_map(Table::tables)
@@ -85,6 +123,21 @@ impl AppInfo {
                 .collect(),
             name,
         })
+    }
+
+    /// The build number of a branch, or of the public one if it's gone.
+    pub fn build_on(&self, branch: &str) -> u32 {
+        self.branches
+            .iter()
+            .find(|b| b.name == branch)
+            .map_or(self.build_id, |b| b.build_id)
+    }
+
+    pub fn size_on(&self, os: Os, language: &str, branch: &str) -> u64 {
+        self.depots_for(os, language)
+            .iter()
+            .filter_map(|d| Some(d.build(branch)?.size))
+            .sum()
     }
 
     /// The depots that make up an install for the given platform and language.
@@ -104,7 +157,7 @@ impl AppInfo {
     fn matching(&self, os: Os, language: &str) -> impl Iterator<Item = &Depot> {
         self.depots
             .iter()
-            .filter(|d| d.manifest.is_some() || d.from_app.is_some())
+            .filter(|d| !d.builds.is_empty() || d.from_app.is_some())
             .filter(|d| d.from_app != Some(REDISTRIBUTABLES_APP))
             .filter(move |d| d.os.is_empty() || d.os.contains(&os))
             .filter(|d| arch_matches(d.arch.as_deref()))
@@ -170,19 +223,38 @@ fn non_empty(text: Option<&str>) -> Option<String> {
 }
 
 impl Depot {
+    /// This depot's content on a branch. Depots a branch doesn't mention are the
+    /// same as on the public one.
+    pub fn build(&self, branch: &str) -> Option<Build> {
+        self.builds
+            .get(branch)
+            .or_else(|| self.builds.get(PUBLIC))
+            .copied()
+    }
+
     fn parse(id: u32, table: &Table) -> Self {
         let config = table.table("config");
-        let public = table.table("manifests").and_then(|m| m.get("public"));
-        let (manifest, size, download_size) = match public {
-            // Older entries store just the manifest id.
-            Some(Value::Text(gid)) => (gid.parse().ok(), 0, 0),
-            Some(Value::Table(t)) => (
-                t.number("gid"),
-                t.number("size").unwrap_or_default(),
-                t.number("download").unwrap_or_default(),
-            ),
-            None => (None, 0, 0),
-        };
+        let builds = table
+            .table("manifests")
+            .into_iter()
+            .flat_map(|m| &m.0)
+            .filter_map(|(branch, value)| {
+                let build = match value {
+                    // Older entries store just the manifest id.
+                    Value::Text(gid) => Build {
+                        manifest: gid.parse().ok()?,
+                        size: table.number("maxsize").unwrap_or_default(),
+                        download_size: 0,
+                    },
+                    Value::Table(t) => Build {
+                        manifest: t.number("gid")?,
+                        size: t.number("size").unwrap_or_default(),
+                        download_size: t.number("download").unwrap_or_default(),
+                    },
+                };
+                Some((branch.clone(), build))
+            })
+            .collect();
         Depot {
             id,
             os: config
@@ -192,13 +264,7 @@ impl Depot {
             arch: non_empty(config.and_then(|c| c.text("osarch"))),
             language: non_empty(config.and_then(|c| c.text("language"))),
             dlc_app: table.number("dlcappid"),
-            manifest,
-            size: if size == 0 {
-                table.number("maxsize").unwrap_or_default()
-            } else {
-                size
-            },
-            download_size,
+            builds,
             from_app: table.number("depotfromapp"),
         }
     }
@@ -244,10 +310,11 @@ mod tests {
     "12" { "config" { "language" "polish" } "manifests" { "public" { "gid" "333" } } }
     "13" { "dlcappid" "99" "manifests" { "public" { "gid" "444" } } }
     "14" { "config" { "osarch" "32" } "manifests" { "public" { "gid" "555" } } }
-    "15" { "manifests" { "secret" { "gid" "666" } } }
+    "15" { "config" { "oslist" "windows" } "manifests" { "secret" { "gid" "666" } } }
     "228983" { "depotfromapp" "228980" "sharedinstall" "1" }
-    "branches" { "public" { "buildid" "77" } }
+    "branches" { "public" { "buildid" "77" } "secret" { "buildid" "78" "pwdrequired" "1" } }
   }
+  "extended" { "listofdlc" "99, 100" }
 }"#;
 
     fn ids(depots: Vec<&Depot>) -> Vec<u32> {
@@ -259,9 +326,16 @@ mod tests {
         let app = AppInfo::parse(1, SAMPLE).unwrap();
         assert_eq!((app.name.as_str(), app.build_id), ("Orchard", 77));
         assert_eq!(ids(app.depots_for(Os::Linux, "english")), [10]);
-        assert_eq!(ids(app.depots_for(Os::Windows, "english")), [10, 11]);
+        assert_eq!(ids(app.depots_for(Os::Windows, "english")), [10, 11, 15]);
+        // Nothing for the public branch, and other branches fall back to it.
+        assert_eq!(app.depots[5].build(PUBLIC), None);
+        assert_eq!(app.depots[5].build("secret").unwrap().manifest, 666);
+        assert_eq!(app.depots[0].build("secret").unwrap().manifest, 111);
+        assert_eq!((app.build_on("secret"), app.build_on("gone")), (78, 77));
+        assert!(app.branches[1].needs_password && app.dlc == [99, 100]);
         assert_eq!(ids(app.depots_for(Os::Macos, "polish")), [10, 12]);
-        assert_eq!(app.depots[1].manifest, Some(222));
+        assert_eq!(app.depots[1].build(PUBLIC).unwrap().manifest, 222);
+        assert_eq!(app.size_on(Os::Linux, "english", PUBLIC), 50);
         assert_eq!(ids(app.dlc_depots_for(Os::Linux, "english")), [13]);
     }
 

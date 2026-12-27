@@ -26,6 +26,7 @@ pub struct StoreItem {
     pub discount: u32,
     pub free: bool,
     pub review: Option<String>,
+    pub screenshots: Vec<String>,
     pub windows: bool,
     pub mac: bool,
     pub linux: bool,
@@ -54,6 +55,7 @@ pub async fn items(http: &reqwest::Client, apps: &[u32], country: &str) -> Resul
                 include_platforms: Some(true),
                 include_reviews: Some(true),
                 include_basic_info: Some(true),
+                include_screenshots: Some(true),
                 ..Default::default()
             })
             .into(),
@@ -141,6 +143,104 @@ pub async fn front_page(http: &reqwest::Client, country: &str) -> Result<Vec<Sec
     ])
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct News {
+    pub title: String,
+    pub url: String,
+    pub date: u32,
+    #[serde(default)]
+    pub feedlabel: String,
+}
+
+/// Recent headlines from the game's own announcements. The articles open in a
+/// browser.
+pub async fn news(http: &reqwest::Client, app: u32) -> Result<Vec<News>> {
+    #[derive(Deserialize)]
+    struct Response {
+        appnews: AppNews,
+    }
+    #[derive(Deserialize)]
+    struct AppNews {
+        #[serde(default)]
+        newsitems: Vec<News>,
+    }
+    let app = app.to_string();
+    let response: Response = fetch(
+        http,
+        "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/",
+        &[
+            ("appid", app.as_str()),
+            ("count", "8"),
+            ("maxlength", "1"),
+            ("feeds", "steam_community_announcements,steam_updates"),
+        ],
+    )
+    .await?;
+    Ok(response
+        .appnews
+        .newsitems
+        .into_iter()
+        .filter(|n| n.url.starts_with("https://") || n.url.starts_with("http://"))
+        .collect())
+}
+
+/// How many people are playing right now.
+pub async fn players_now(http: &reqwest::Client, app: u32) -> Result<u32> {
+    #[derive(Deserialize)]
+    struct Response {
+        response: Count,
+    }
+    #[derive(Deserialize)]
+    struct Count {
+        #[serde(default)]
+        player_count: u32,
+    }
+    let app = app.to_string();
+    let response: Response = fetch(
+        http,
+        "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/",
+        &[("appid", app.as_str())],
+    )
+    .await?;
+    Ok(response.response.player_count)
+}
+
+/// A public wishlist, in the owner's order.
+pub async fn wishlist(http: &reqwest::Client, steam_id: u64) -> Result<Vec<u32>> {
+    #[derive(Deserialize)]
+    struct Response {
+        response: List,
+    }
+    #[derive(Deserialize)]
+    struct List {
+        #[serde(default)]
+        items: Vec<Wish>,
+    }
+    #[derive(Deserialize)]
+    struct Wish {
+        appid: u32,
+        #[serde(default)]
+        priority: u32,
+    }
+    let id = steam_id.to_string();
+    let response: Response = fetch(
+        http,
+        "https://api.steampowered.com/IWishlistService/GetWishlist/v1/",
+        &[("steamid", id.as_str())],
+    )
+    .await?;
+    let mut items = response.response.items;
+    // Zero means it was never given a place.
+    items.sort_by_key(|w| {
+        if w.priority == 0 {
+            u32::MAX
+        } else {
+            w.priority
+        }
+    });
+    Ok(items.into_iter().map(|w| w.appid).collect())
+}
+
 pub fn page_link(app: u32) -> String {
     format!("https://store.steampowered.com/app/{app}/")
 }
@@ -150,8 +250,16 @@ async fn get<T: DeserializeOwned>(
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<T> {
+    fetch(http, &format!("{API}/{path}"), query).await
+}
+
+async fn fetch<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<T> {
     Ok(http
-        .get(format!("{API}/{path}"))
+        .get(url)
         .query(query)
         .send()
         .await?
@@ -197,6 +305,18 @@ fn read_item(item: &proto::StoreItem) -> StoreItem {
             .review_score_label
             .clone()
             .filter(|r| !r.is_empty()),
+        screenshots: item
+            .screenshots
+            .all_ages_screenshots
+            .iter()
+            .take(8)
+            .map(|s| {
+                format!(
+                    "https://shared.steamstatic.com/store_item_assets/{}",
+                    s.filename()
+                )
+            })
+            .collect(),
         windows: item.platforms.windows(),
         mac: item.platforms.mac(),
         linux: item.platforms.steamos_linux(),

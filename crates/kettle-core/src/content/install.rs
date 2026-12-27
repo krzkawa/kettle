@@ -7,7 +7,7 @@ use super::cdn::Cdn;
 use super::manifest::{self, Chunk, File, Kind};
 use super::{DepotKey, chunk};
 use crate::Os;
-use crate::appinfo::{AppInfo, Depot};
+use crate::appinfo::{AppInfo, Build, Depot, PUBLIC};
 use crate::library::{Installed, Library, parents_are_real, remove_files};
 use crate::session::Session;
 use anyhow::{Context, Result, bail};
@@ -18,6 +18,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const PARALLEL_DOWNLOADS: usize = 16;
@@ -86,6 +89,9 @@ pub struct Request<'a> {
     pub app: &'a AppInfo,
     pub os: Os,
     pub language: &'a str,
+    pub branch: &'a str,
+    /// Bytes per second, or 0 for no limit.
+    pub speed_limit: u64,
     pub progress: Arc<Progress>,
     pub cancel: CancellationToken,
 }
@@ -107,6 +113,8 @@ async fn run(request: Request<'_>) -> Result<Installed> {
         app,
         os,
         language,
+        branch,
+        speed_limit,
         progress,
         ..
     } = request;
@@ -146,18 +154,27 @@ async fn run(request: Request<'_>) -> Result<Installed> {
             }
             continue;
         };
-        let (content_app, id) = match (depot.from_app, depot.manifest) {
-            (Some(other), _) => {
+        let (content_app, build) = match depot.from_app {
+            Some(other) => {
                 let source = session.app_info(other).await?;
                 let shared = source.depots.iter().find(|d| d.id == depot.id);
-                (other, shared.and_then(|d| d.manifest))
+                (other, shared.and_then(|d| d.build(PUBLIC)))
             }
-            (None, manifest) => (app.id, manifest),
+            None => (app.id, depot.build(branch)),
         };
-        let Some(id) = id else { continue };
+        // A depot that only exists on some other branch.
+        let Some(Build { manifest: id, .. }) = build else {
+            continue;
+        };
+        let source_branch = if depot.from_app.is_none() && depot.builds.contains_key(branch) {
+            branch
+        } else {
+            PUBLIC
+        };
         manifests.push((
             depot.id,
-            cdn.manifest(content_app, depot.id, id, &key).await?,
+            cdn.manifest(content_app, depot.id, id, source_branch, &key)
+                .await?,
         ));
         keys.insert(depot.id, key);
         versions.insert(depot.id, id);
@@ -188,7 +205,8 @@ async fn run(request: Request<'_>) -> Result<Installed> {
         folder,
         os,
         language: language.to_owned(),
-        build_id: app.build_id,
+        build_id: app.build_on(branch),
+        branch: branch.to_owned(),
         depots: versions,
         size: total,
         complete: false,
@@ -230,11 +248,13 @@ async fn run(request: Request<'_>) -> Result<Installed> {
     }
 
     progress.enter(Stage::Downloading);
+    let throttle = Throttle::new(speed_limit);
     stream::iter(missing.into_iter().map(Ok))
         .try_for_each_concurrent(PARALLEL_DOWNLOADS, |job| {
-            let (cdn, progress) = (&cdn, progress.clone());
+            let (cdn, throttle, progress) = (&cdn, &throttle, progress.clone());
             let key = keys[&job.depot];
             async move {
+                throttle.wait_for(job.chunk.compressed).await;
                 let data = cdn.chunk(job.depot, job.chunk, &key).await?;
                 progress
                     .received
@@ -263,6 +283,35 @@ async fn run(request: Request<'_>) -> Result<Installed> {
     record.complete = true;
     library.save(&record)?;
     Ok(record)
+}
+
+/// Spaces out downloads so that together they stay under a speed limit.
+struct Throttle {
+    bytes_per_second: u64,
+    next: Mutex<Instant>,
+}
+
+impl Throttle {
+    fn new(bytes_per_second: u64) -> Self {
+        Throttle {
+            bytes_per_second,
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn wait_for(&self, bytes: u32) {
+        if self.bytes_per_second == 0 {
+            return;
+        }
+        let start = {
+            let mut next = self.next.lock().await;
+            let start = (*next).max(Instant::now());
+            let seconds = f64::from(bytes) / self.bytes_per_second as f64;
+            *next = start + Duration::from_secs_f64(seconds);
+            start
+        };
+        tokio::time::sleep_until(start).await;
+    }
 }
 
 struct Job {
@@ -342,8 +391,10 @@ fn clear_links(dir: &Path, known: &BTreeSet<PathBuf>, files: &[(u32, File)]) -> 
         .collect();
     // Parents sort first, so a link is gone before anything inside it is looked at.
     for relative in known {
-        let path = dir.join(relative);
-        if parents_are_real(dir, relative)
+        // This list can come from a saved record, so don't take it on trust.
+        let relative = manifest::safe_path(&relative.to_string_lossy())?;
+        let path = dir.join(&relative);
+        if parents_are_real(dir, &relative)
             && let Ok(target) = fs::read_link(&path)
             && wanted.get(relative.as_path()) != Some(&target.as_path())
         {
@@ -358,16 +409,55 @@ fn clear_links(dir: &Path, known: &BTreeSet<PathBuf>, files: &[(u32, File)]) -> 
 /// the manifest check didn't foresee. Removes any that lead outside.
 fn verify_links(dir: &Path, files: &[(u32, File)]) -> Result<()> {
     let root = fs::canonicalize(dir)?;
+    let mut refused = None;
     for (_, file) in files {
         let path = dir.join(&file.path);
         if matches!(file.kind, Kind::Symlink(_))
-            && fs::canonicalize(&path).is_ok_and(|end| !end.starts_with(&root))
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+            && !leads_inside(&root, &path, 0)
         {
             fs::remove_file(&path)?;
-            bail!("{} leads outside the game's folder", file.path.display());
+            refused.get_or_insert(file.path.display());
         }
     }
-    Ok(())
+    match refused {
+        Some(path) => bail!("{path} leads outside the game's folder"),
+        None => Ok(()),
+    }
+}
+
+/// Whether a link certainly ends up under `root`. A link to something missing
+/// counts only if the place it would be created is inside too.
+fn leads_inside(root: &Path, link: &Path, followed: u32) -> bool {
+    match fs::canonicalize(link) {
+        Ok(end) => return end.starts_with(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && followed < 40 => {}
+        Err(_) => return false,
+    }
+    let (Some(parent), Ok(target)) = (link.parent(), fs::read_link(link)) else {
+        return false;
+    };
+    let full = parent.join(target);
+    let Some((existing, real)) = full
+        .ancestors()
+        .find_map(|p| Some((p, fs::canonicalize(p).ok()?)))
+    else {
+        return false;
+    };
+    let Ok(missing) = full.strip_prefix(existing) else {
+        return false;
+    };
+    let mut parts = missing.components();
+    let plain = missing
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    // The first missing part may itself be a link to something missing.
+    let next = parts.next().map(|part| real.join(part));
+    let next_is_safe = next.is_none_or(|next| {
+        !fs::symlink_metadata(&next).is_ok_and(|m| m.is_symlink())
+            || leads_inside(root, &next, followed + 1)
+    });
+    real.starts_with(root) && plain && next_is_safe
 }
 
 fn finish(dir: &Path, file: &File) -> Result<()> {
@@ -454,6 +544,20 @@ mod tests {
             user_config: false,
             chunks,
         }
+    }
+
+    #[tokio::test]
+    async fn downloads_stay_under_the_limit() {
+        let throttle = Throttle::new(10_000);
+        let start = Instant::now();
+        for _ in 0..4 {
+            throttle.wait_for(1000).await;
+        }
+        // The first goes straight away; three more wait a tenth of a second each.
+        assert!(start.elapsed() >= Duration::from_millis(295));
+        let start = Instant::now();
+        Throttle::new(0).wait_for(u32::MAX).await;
+        assert!(start.elapsed() < Duration::from_millis(50));
     }
 
     #[test]
@@ -584,5 +688,30 @@ mod tests {
         finish(&dir, &bad.1).unwrap();
         assert!(verify_links(&dir, &[bad]).is_err());
         assert!(fs::symlink_metadata(dir.join("bad")).is_err());
+
+        // Links to things that don't exist, directly and through another link.
+        let (inside, outward) = (link("later", "real/new"), link("new", "mine/new"));
+        let chained = link("chain", "new");
+        for (_, link) in [&inside, &outward, &chained] {
+            finish(&dir, link).unwrap();
+        }
+        assert!(verify_links(&dir, std::slice::from_ref(&inside)).is_ok());
+        assert!(verify_links(&dir, &[inside, chained, outward]).is_err());
+        for gone in ["chain", "new"] {
+            assert!(fs::symlink_metadata(dir.join(gone)).is_err(), "{gone}");
+        }
+        assert!(fs::symlink_metadata(dir.join("later")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_record_cannot_point_outside() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("game");
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("anywhere", temp.path().join("theirs")).unwrap();
+        let known = [PathBuf::from("../theirs")].into();
+        assert!(clear_links(&dir, &known, &[]).is_err());
+        assert!(fs::symlink_metadata(temp.path().join("theirs")).is_ok());
     }
 }

@@ -18,7 +18,9 @@ Usage: kettle [options]
 
   --demo               Use sample data instead of connecting to Steam
   --page NAME          Open this page first. With --demo: library, game, store,
-                       friends, downloads, settings or sign-in. Otherwise: store
+                       product, profile, friends, downloads, settings or
+                       sign-in. Otherwise: store,
+                       or app:ID for a store page
   --theme light|dark   Override the theme
   --size WxH           Set the window size
   --screenshot FILE    Save a PNG of the window and quit

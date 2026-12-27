@@ -158,14 +158,23 @@ pub fn merge(manifests: Vec<(u32, Manifest)>) -> Result<Vec<(u32, File)>> {
 fn check_links(files: &[(u32, File)]) -> Result<()> {
     // Whether two spellings name the same file depends on the disk, so the
     // links have to be safe either way.
-    follow_links(files, |path| path.to_string_lossy().into_owned())?;
+    follow_links(files, slashed)?;
     follow_links(files, folded)
+}
+
+/// A path with the same separator on every system, so that names compare equal
+/// however they were put together.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// A name with case and accent encoding evened out, as macOS and Windows
 /// compare them.
 fn folded(path: &Path) -> String {
-    path.to_string_lossy()
+    slashed(path)
+        .chars()
+        // Some Mac disks skip over these invisible characters entirely.
+        .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
         .nfd()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
@@ -450,7 +459,11 @@ mod tests {
     #[test]
     fn refuses_links_disguised_by_spelling() {
         // The same name to a Mac: composed and decomposed accents, a long s.
-        for (one, other) in [("\u{e9}/up", "e\u{301}/up"), ("\u{17f}/up", "S/up")] {
+        for (one, other) in [
+            ("\u{e9}/up", "e\u{301}/up"),
+            ("\u{17f}/up", "S/up"),
+            ("a\u{200d}/up", "a/up"),
+        ] {
             let target = format!("{other}/..");
             assert!(merge_links(&[(one, Some("..")), ("out", Some(&target))]).is_err());
         }

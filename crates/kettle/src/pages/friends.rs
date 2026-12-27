@@ -11,16 +11,19 @@ use kettle_core::session::{Persona, Presence};
 #[derive(Default)]
 pub struct View {
     pub open: Option<u64>,
+    /// The open group and channel, used when `open` isn't set.
+    pub group: Option<(u64, u64)>,
     draft: String,
 }
 
 impl View {
     pub fn show(&mut self, ui: &mut Ui, model: &mut Model) {
-        if model.friends.is_empty() {
+        model.need_groups();
+        if model.friends.is_empty() && model.groups.is_empty() && model.requests.is_empty() {
             let (heading, body) = if model.online() {
                 (
                     "No friends here yet",
-                    "Friends you add on Steam show up here.",
+                    "Add someone with their friend code on the Community page.",
                 )
             } else {
                 (
@@ -39,20 +42,16 @@ impl View {
             .show(ui, |ui| self.list(ui, model));
         CentralPanel::default()
             .frame(Frame::new().fill(p.surface))
-            .show(ui, |ui| match self.open {
-                Some(friend) => self.chat(ui, model, friend),
-                None => widgets::empty(ui, "Pick someone to talk to", ""),
+            .show(ui, |ui| match (self.open, self.group) {
+                (Some(friend), _) => self.chat(ui, model, friend),
+                (None, Some((group, channel))) => self.group_chat(ui, model, group, channel),
+                (None, None) => widgets::empty(ui, "Pick someone to talk to", ""),
             });
     }
 
     fn list(&mut self, ui: &mut Ui, model: &mut Model) {
         let mut friends: Vec<Persona> = model.friends.values().cloned().collect();
-        friends.sort_by_key(|f| {
-            (
-                f.presence,
-                f.name.as_deref().unwrap_or_default().to_lowercase(),
-            )
-        });
+        friends.sort_by_key(|f| (f.presence, model.friend_name(f.steam_id).to_lowercase()));
         ScrollArea::vertical()
             .id_salt("friends list")
             .auto_shrink(false)
@@ -64,6 +63,7 @@ impl View {
                             ui.add_space(10.0);
                             widgets::title(ui, "Friends");
                         });
+                        requests(ui, model);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for (presence, heading) in [
                             (Presence::Playing, "In a game"),
@@ -84,17 +84,153 @@ impl View {
                             for friend in group {
                                 if self.row(ui, model, friend) {
                                     self.open = Some(friend.steam_id);
+                                    self.group = None;
                                     self.draft.clear();
                                 }
                             }
                         }
+                        self.groups(ui, model);
                     });
             });
     }
 
+    fn groups(&mut self, ui: &mut Ui, model: &Model) {
+        if model.groups.is_empty() {
+            return;
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            widgets::muted(ui, format!("Group chats ({})", model.groups.len()));
+        });
+        for group in &model.groups {
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.add(Label::new(RichText::new(&group.name).font(strong(14.0))).truncate());
+            });
+            for (channel, name) in &group.channels {
+                let selected = self.open.is_none() && self.group == Some((group.id, *channel));
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    let button = egui::Button::selectable(selected, format!("# {name}"));
+                    if ui.add(button.truncate()).clicked() {
+                        self.group = Some((group.id, *channel));
+                        self.open = None;
+                        self.draft.clear();
+                    }
+                });
+            }
+        }
+    }
+
+    fn group_chat(&mut self, ui: &mut Ui, model: &mut Model, group: u64, channel: u64) {
+        model.need_group_history(group, channel);
+        let p = palette(ui);
+        let me = model.my_id();
+        let (name, about) = match model.groups.iter().find(|g| g.id == group) {
+            Some(g) => {
+                let room = g.channels.iter().find(|c| c.0 == channel);
+                let room = room.map_or("", |c| c.1.as_str());
+                (
+                    g.name.clone(),
+                    format!("# {room}, {} online", g.members_online),
+                )
+            }
+            None => ("Group chat".into(), String::new()),
+        };
+        Panel::top("group header")
+            .frame(Frame::new().inner_margin(Margin::symmetric(24, 18)))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                widgets::subtitle(ui, &name);
+                widgets::muted(ui, about);
+            });
+        if let Some(text) = self.input(ui, model) {
+            model.send(Command::SendToGroup {
+                group,
+                channel,
+                text,
+            });
+        }
+        CentralPanel::default()
+            .frame(Frame::new().inner_margin(Margin::symmetric(24, 0)))
+            .show(ui, |ui| {
+                let messages = model.group_chats.get(&(group, channel));
+                let messages = messages.map_or(&[][..], Vec::as_slice);
+                if messages.is_empty() {
+                    widgets::empty(ui, "No recent messages", "");
+                    return;
+                }
+                ScrollArea::vertical()
+                    .id_salt(("group", group, channel))
+                    .auto_shrink(false)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut previous = None;
+                        for message in messages {
+                            if previous != Some(message.sender) {
+                                ui.add_space(10.0);
+                                let mine = Some(message.sender) == me;
+                                let color = if mine { p.good } else { p.text };
+                                let name = model.friend_name(message.sender);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).font(strong(13.5)).color(color));
+                                    let when = RichText::new(widgets::ago(message.time));
+                                    ui.label(when.font(regular(12.0)).color(p.muted));
+                                });
+                            }
+                            ui.add(Label::new(&message.text).wrap().selectable(true));
+                            previous = Some(message.sender);
+                        }
+                        ui.add_space(8.0);
+                    });
+            });
+    }
+
+    /// The box for writing a message. Returns the text once it's sent.
+    fn input(&mut self, ui: &mut Ui, model: &Model) -> Option<String> {
+        Panel::bottom("chat input")
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin::symmetric(24, 18)))
+            .show(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ready = model.online() && !self.draft.trim().is_empty();
+                    let clicked = ui
+                        .add_enabled_ui(ready, |ui| widgets::primary(ui, "Send"))
+                        .inner
+                        .clicked();
+                    let hint = if model.online() {
+                        "Write a message"
+                    } else {
+                        "You're offline"
+                    };
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut self.draft)
+                            .hint_text(hint)
+                            .char_limit(2000)
+                            .margin(Margin::symmetric(12, 10))
+                            .desired_width(ui.available_width()),
+                    );
+                    let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if !ready || !(clicked || entered) {
+                        return None;
+                    }
+                    edit.request_focus();
+                    Some(std::mem::take(&mut self.draft).trim().to_owned())
+                })
+                .inner
+            })
+            .inner
+    }
+
     fn row(&self, ui: &mut Ui, model: &mut Model, friend: &Persona) -> bool {
         let p = palette(ui);
-        let name = friend.name.clone().unwrap_or_else(|| "Loading…".into());
+        let name = match (model.nicknames.get(&friend.steam_id), &friend.name) {
+            (Some(name), _) | (None, Some(name)) => name.clone(),
+            (None, None) => "Loading…".into(),
+        };
         let unread = model.unread.get(&friend.steam_id).copied().unwrap_or(0);
         let selected = self.open == Some(friend.steam_id);
         let (rect, response) =
@@ -173,6 +309,18 @@ impl View {
             );
         }
         focus_ring(ui, &response, RADIUS);
+        response.context_menu(|ui| {
+            if ui.button("View profile").clicked() {
+                let link = format!("https://steamcommunity.com/profiles/{}", friend.steam_id);
+                model.send(Command::Open(link));
+            }
+            ui.menu_button("Remove friend", |ui| {
+                ui.label(format!("Remove {name} from your friends?"));
+                if ui.button("Remove").clicked() {
+                    model.send(Command::RemoveFriend(friend.steam_id));
+                }
+            });
+        });
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
@@ -202,36 +350,9 @@ impl View {
                 widgets::muted(ui, status);
             });
 
-        Panel::bottom("chat input")
-            .show_separator_line(false)
-            .frame(Frame::new().inner_margin(Margin::symmetric(24, 18)))
-            .show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let ready = model.online() && !self.draft.trim().is_empty();
-                    let clicked = ui
-                        .add_enabled_ui(ready, |ui| widgets::primary(ui, "Send"))
-                        .inner
-                        .clicked();
-                    let hint = if model.online() {
-                        "Write a message"
-                    } else {
-                        "You're offline"
-                    };
-                    let edit = ui.add(
-                        TextEdit::singleline(&mut self.draft)
-                            .hint_text(hint)
-                            .char_limit(2000)
-                            .margin(Margin::symmetric(12, 10))
-                            .desired_width(ui.available_width()),
-                    );
-                    let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ready && (clicked || entered) {
-                        let text = std::mem::take(&mut self.draft).trim().to_owned();
-                        model.send(Command::Send { friend, text });
-                        edit.request_focus();
-                    }
-                });
-            });
+        if let Some(text) = self.input(ui, model) {
+            model.send(Command::Send { friend, text });
+        }
 
         CentralPanel::default()
             .frame(Frame::new().inner_margin(Margin::symmetric(24, 0)))
@@ -297,4 +418,30 @@ fn playing(friend: &Persona, model: &Model) -> Option<String> {
         let known = model.games.get(&friend.game_id).map(|g| g.name.clone());
         known.or_else(|| model.store.get(&friend.game_id).map(|s| s.name.clone()))
     })
+}
+
+/// People asking to be friends.
+fn requests(ui: &mut Ui, model: &mut Model) {
+    for id in model.requests.clone() {
+        let name = model.friend_name(id);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add(Label::new(format!("{name} wants to be friends")).wrap());
+                ui.horizontal(|ui| {
+                    let accepted = ui.button("Accept").clicked();
+                    let declined = ui.button("Decline").clicked();
+                    if accepted {
+                        model.send(Command::AddFriend(id));
+                    } else if declined {
+                        model.send(Command::RemoveFriend(id));
+                    }
+                    if accepted || declined {
+                        model.requests.retain(|r| *r != id);
+                    }
+                });
+            });
+        });
+    }
 }

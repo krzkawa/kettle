@@ -4,13 +4,17 @@
 use crate::app::{Download, DownloadState, Model, Page, Speed};
 use crate::backend::{Connection, Update};
 use crate::pages::{friends, sign_in};
+use kettle_core::community::{Achievement, FriendsWhoPlay, Group};
 use kettle_core::content::install::Progress;
 use kettle_core::library::Installed;
 use kettle_core::session::{ChatMessage, Event, OwnedGame, Persona, Presence};
-use kettle_core::store::StoreItem;
+use kettle_core::store::{News, StoreItem};
 use kettle_core::{AppInfo, Os};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Our own id.
+const ME: u64 = 99;
 
 const GAMES: [(&str, u32, u32); 18] = [
     ("Lantern Post", 5220, 0),
@@ -47,7 +51,7 @@ pub fn fill(
     if page != Some("sign-in") {
         updates.push(Update::Connection(Connection::Online {
             account: "demo".into(),
-            steam_id: 1,
+            steam_id: ME,
         }));
     } else {
         updates.push(Update::Connection(Connection::SignedOut));
@@ -79,6 +83,7 @@ pub fn fill(
                 os: Os::current(),
                 language: "english".into(),
                 build_id: 1,
+                branch: "public".into(),
                 depots: Default::default(),
                 size: 4_300_000_000 + 900_000_000 * i as u64,
                 complete: true,
@@ -154,6 +159,7 @@ pub fn fill(
     updates.push(Update::Social(Event::Friends {
         ids: ids.clone(),
         removed: Vec::new(),
+        requests: vec![50],
         full: true,
     }));
     updates.push(Update::Social(Event::Personas(
@@ -195,6 +201,60 @@ pub fn fill(
             })
             .collect(),
     });
+    let news = |title: &str, days: u32| News {
+        title: title.into(),
+        url: "https://example.com/".into(),
+        date: now - days * 86400,
+        feedlabel: String::new(),
+    };
+    updates.push(Update::News {
+        app: id(0),
+        items: vec![
+            news("Version 1.4: night trains and a new signal box", 2),
+            news("What we're working on this winter", 16),
+            news("Hotfix for the harbour junction", 33),
+        ],
+    });
+    updates.push(Update::PlayersNow {
+        app: id(0),
+        count: 4182,
+    });
+    let achievement = |name: &str, description: &str, unlocked| Achievement {
+        name: name.into(),
+        description: description.into(),
+        icon: None,
+        unlocked,
+        rarity: "18.4".into(),
+    };
+    updates.push(Update::AchievementList {
+        app: id(0),
+        list: vec![
+            achievement("First light", "Light every lamp on the pier", true),
+            achievement("Return to sender", "Deliver ten letters", true),
+            achievement("Timetable", "Run a full day without a delay", true),
+            achievement("Fog signal", "Stop a train with only a lantern", false),
+            achievement("Last post", "Hidden until you unlock it", false),
+        ],
+    });
+    updates.push(Update::WhoPlays {
+        app: id(0),
+        friends: FriendsWhoPlay {
+            playing: vec![2],
+            recent: vec![(1, 340)],
+            ever: vec![(4, 5100)],
+        },
+    });
+    updates.push(Update::Groups(vec![Group {
+        id: 9,
+        name: "Tuesday co-op".into(),
+        members_online: 4,
+        channels: vec![(1, "Home".into()), (2, "planning".into())],
+    }]));
+    model.settings.favourites = [id(0), id(2)].into();
+    let evenings = [id(4), id(10), id(13)].into();
+    let collections = &mut model.settings.collections;
+    collections.insert("Short evenings".into(), evenings);
+
     for update in updates {
         model.apply(update, form, Some(1));
     }
@@ -214,17 +274,32 @@ pub fn fill(
             state,
             speed: Speed {
                 bytes_per_second: 38_000_000.0,
+                history: (0..90)
+                    .map(|i| f64::from(i) * 0.31)
+                    .map(|t| 3.4e7 + 9e6 * t.sin() + 5e6 * (t * 2.7).cos())
+                    .collect(),
                 ..Speed::default()
             },
         });
     }
     model.details.insert(id(0), AppInfo::default());
+    model.achievements.insert(id(0), (3, 5));
+    for (id, name) in [(ME, "demo"), (50, "Harriet")] {
+        let person = Persona {
+            steam_id: id,
+            name: Some(name.into()),
+            ..Persona::default()
+        };
+        model.others.insert(id, person);
+    }
 
     chat.open = Some(1);
     form.show_qr("https://example.com/this-is-only-a-demo");
     model.page = match page {
         Some("game") => Page::Game(id(0)),
         Some("store") => Page::Store,
+        Some("product") => Page::Product(903),
+        Some("profile") => Page::Profile,
         Some("friends") => Page::Friends,
         Some("downloads") => Page::Downloads,
         Some("settings") => Page::Settings,

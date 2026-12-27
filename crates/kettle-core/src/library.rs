@@ -1,7 +1,7 @@
 //! Games on disk: the ones Kettle installed, and the ones the official Steam
 //! client did.
 
-use crate::appinfo::LaunchOption;
+use crate::appinfo::{LaunchOption, PUBLIC};
 use crate::content::manifest::safe_path;
 use crate::{Os, kv, write_atomically};
 use anyhow::{Context, Result, bail};
@@ -27,12 +27,18 @@ pub struct Installed {
     pub os: Os,
     pub language: String,
     pub build_id: u32,
+    #[serde(default = "public")]
+    pub branch: String,
     pub depots: BTreeMap<u32, u64>,
     pub size: u64,
     /// False while a download is unfinished.
     pub complete: bool,
     pub launch: Vec<LaunchOption>,
     pub files: BTreeSet<PathBuf>,
+}
+
+fn public() -> String {
+    PUBLIC.to_owned()
 }
 
 impl Library {
@@ -251,6 +257,7 @@ mod tests {
             os: Os::current(),
             language: "english".into(),
             build_id: 1,
+            branch: public(),
             depots: BTreeMap::new(),
             size: 0,
             complete: true,

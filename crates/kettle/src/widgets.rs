@@ -4,6 +4,8 @@ use eframe::egui::{
     self, Align2, Atom, Button, Color32, CornerRadius, Pos2, Rect, Response, RichText, Role, Sense,
     Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
+use std::path::PathBuf;
+use std::sync::mpsc;
 
 /// The main action on a screen.
 pub fn primary(ui: &mut Ui, text: &str) -> Response {
@@ -69,6 +71,35 @@ pub fn empty(ui: &mut Ui, heading: &str, body: &str) {
         ui.set_max_width(440.0);
         muted(ui, body);
     });
+}
+
+/// Ask for a program with the system's file window. The receiver disconnects if
+/// it's closed without choosing.
+pub fn pick_file(ctx: egui::Context) -> mpsc::Receiver<PathBuf> {
+    let dialog = rfd::AsyncFileDialog::new().set_title("Choose a program");
+    pick(ctx, dialog.pick_file())
+}
+
+pub fn pick_folder(ctx: egui::Context) -> mpsc::Receiver<PathBuf> {
+    let dialog = rfd::AsyncFileDialog::new().set_title("Choose a library folder");
+    pick(ctx, dialog.pick_folder())
+}
+
+/// The window blocks, so it's waited for on its own thread. macOS insists on
+/// creating it from the main thread, which has already happened by now.
+fn pick(
+    ctx: egui::Context,
+    dialog: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+) -> mpsc::Receiver<PathBuf> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Some(chosen) = futures_executor::block_on(dialog) {
+            let _ = sender.send(chosen.path().to_owned());
+        }
+        drop(sender);
+        ctx.request_repaint();
+    });
+    receiver
 }
 
 pub fn focus_ring(ui: &Ui, response: &Response, radius: u8) {
@@ -243,6 +274,19 @@ pub fn fact(ui: &mut Ui, label: &str, value: &str) {
     ui.add_space(14.0);
 }
 
+/// 12345 as "12,345".
+pub fn grouped(number: u32) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn playtime(minutes: u32) -> String {
     match minutes {
         0 => "Not played yet".into(),
@@ -286,6 +330,10 @@ mod tests {
         assert_eq!(since(30 * 3600), "Yesterday");
         assert_eq!(since(45 * 86400), "1 month ago");
         assert_eq!(since(800 * 86400), "2 years ago");
+        assert_eq!(
+            (grouped(999), grouped(1_234_567)),
+            ("999".into(), "1,234,567".into())
+        );
         assert_eq!(playtime(0), "Not played yet");
         assert_eq!(playtime(90), "1.5 hours");
         assert_eq!(playtime(9000), "150 hours");
