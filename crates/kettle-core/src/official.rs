@@ -4,9 +4,8 @@
 //! Only a client that Kettle started is ever closed. One that was already open
 //! belongs to the player.
 
-use crate::Os;
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -17,8 +16,47 @@ use tokio::process::Command;
 struct Client {
     start: Vec<String>,
     stop: Vec<String>,
-    /// Succeeds while the client is running.
-    check: Vec<String>,
+    /// Starting and stopping run the client itself, which can last as long as it
+    /// does, so don't wait for them.
+    lasting: bool,
+    check: Check,
+}
+
+/// How to tell whether the client is running.
+#[derive(Debug, Clone)]
+enum Check {
+    /// This command succeeds.
+    #[cfg_attr(windows, allow(dead_code))]
+    Succeeds(Vec<String>),
+    /// This command's output names the program.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Lists(Vec<String>, String),
+}
+
+impl Client {
+    async fn is_running(&self) -> bool {
+        match &self.check {
+            Check::Succeeds(command) => succeeds(command).await,
+            Check::Lists(command, name) => {
+                let Some(mut command) = prepare(command) else {
+                    return false;
+                };
+                let output = command.stdout(Stdio::piped()).output().await;
+                output.is_ok_and(|o| {
+                    let text = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                    text.contains(&name.to_lowercase())
+                })
+            }
+        }
+    }
+
+    async fn run(&self, command: &[String]) -> bool {
+        if self.lasting {
+            prepare(command).is_some_and(|mut c| c.spawn().is_ok())
+        } else {
+            succeeds(command).await
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,10 +123,10 @@ impl OfficialSteam {
         self.state().games += 1;
         let _one_at_a_time = self.busy.lock().await;
         let result = async {
-            if succeeds(&client.check).await {
+            if client.is_running().await {
                 return Ok(());
             }
-            if !succeeds(&client.start).await {
+            if !client.run(&client.start).await {
                 bail!("The official Steam app didn't start.");
             }
             self.state().started_by_us = true;
@@ -131,8 +169,8 @@ impl OfficialSteam {
             }
         }
         // Asking a client that has already gone would open it again.
-        if succeeds(&client.check).await {
-            succeeds(&client.stop).await;
+        if client.is_running().await {
+            client.run(&client.stop).await;
             if !self.wait_until(false, client, self.timing.stopping).await {
                 tracing::warn!("the official Steam app is taking its time to close");
                 return false;
@@ -144,7 +182,7 @@ impl OfficialSteam {
 
     async fn wait_until(&self, running: bool, client: &Client, limit: Duration) -> bool {
         let wait = async {
-            while succeeds(&client.check).await != running {
+            while client.is_running().await != running {
                 tokio::time::sleep(self.timing.poll).await;
             }
         };
@@ -152,95 +190,98 @@ impl OfficialSteam {
     }
 }
 
-/// Run a command to its end and say whether it worked.
-async fn succeeds(command: &[String]) -> bool {
-    let Some((program, arguments)) = command.split_first() else {
-        return false;
-    };
+/// A command on its own: no input, no output, no shell.
+fn prepare(command: &[String]) -> Option<Command> {
+    let (program, arguments) = command.split_first()?;
     let mut command = Command::new(program);
     command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Its own group, so that closing Kettle doesn't take it along.
+    #[cfg(unix)]
+    command.process_group(0);
     #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // no console window
-    command.status().await.is_ok_and(|s| s.success())
+    command
+        .creation_flags(0x0800_0000) // no console window
+        // Windows also looks for libraries in the current folder.
+        .current_dir(system_folder());
+    Some(command)
+}
+
+/// Run a command to its end and say whether it worked.
+async fn succeeds(command: &[String]) -> bool {
+    match prepare(command) {
+        Some(mut command) => command.status().await.is_ok_and(|s| s.success()),
+        None => false,
+    }
+}
+
+/// Where Windows keeps its own tools. They're run from here by full path, so
+/// that nothing with the same name can take their place.
+#[cfg(windows)]
+fn system_folder() -> PathBuf {
+    let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
+    windows
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+}
+
+#[cfg(windows)]
+fn windows_check(program: &str) -> Check {
+    let tool = system_folder().join("tasklist.exe");
+    let filter = format!("IMAGENAME eq {program}");
+    let command = [&*tool.to_string_lossy(), "/NH", "/FI", &filter];
+    Check::Lists(words(&command), program.to_owned())
 }
 
 fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|w| (*w).to_owned()).collect()
 }
 
+#[cfg(target_os = "macos")]
 fn find_client() -> Option<Client> {
-    match Os::current() {
-        Os::Macos => {
-            let home = dirs::home_dir().unwrap_or_default();
-            let places = [PathBuf::from("/Applications"), home.join("Applications")];
-            let app = places
-                .iter()
-                .map(|p| p.join("Steam.app"))
-                .find(|p| p.is_dir())?;
-            let app = app.to_string_lossy();
-            Some(Client {
-                // -g keeps it behind whatever the player is looking at.
-                start: words(&["/usr/bin/open", "-g", "-a", &app, "--args", "-silent"]),
-                stop: words(&["/usr/bin/open", "-g", "steam://exit"]),
-                check: words(&["/usr/bin/pgrep", "-x", "steam_osx"]),
-            })
-        }
-        Os::Windows => {
-            let program = ["ProgramFiles(x86)", "ProgramFiles"]
-                .iter()
-                .filter_map(std::env::var_os)
-                .map(|p| Path::new(&p).join("Steam").join("steam.exe"))
-                .chain(registered())
-                .find(|p| p.is_file())?;
-            let program = program.to_string_lossy().into_owned();
-            // `start` returns at once instead of lasting as long as Steam does.
-            let run = |word: &str| words(&["cmd", "/c", "start", "", &program, word]);
-            Some(Client {
-                start: run("-silent"),
-                stop: run("-shutdown"),
-                check: words(&[
-                    "cmd",
-                    "/c",
-                    "tasklist /NH /FI \"IMAGENAME eq steam.exe\" | find /I \"steam.exe\"",
-                ]),
-            })
-        }
-        Os::Linux => {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let has = |name: &str| std::env::split_paths(&path).any(|p| p.join(name).is_file());
-            let flatpak = [
-                dirs::home_dir().map(|h| h.join(".local/share/flatpak")),
-                Some("/var/lib/flatpak".into()),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|p| p.join("app/com.valvesoftware.Steam").is_dir());
-            let steam = if has("steam") {
-                "steam"
-            } else if flatpak && has("flatpak") {
-                "flatpak run com.valvesoftware.Steam"
-            } else {
-                return None;
-            };
-            let run = |word: &str| words(&["sh", "-c", &format!("setsid {steam} {word} &")]);
-            Some(Client {
-                start: run("-silent"),
-                stop: run("-shutdown"),
-                check: words(&["pgrep", "-x", "steam"]),
-            })
-        }
-    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let places = [PathBuf::from("/Applications"), home.join("Applications")];
+    let app = places
+        .iter()
+        .map(|p| p.join("Steam.app"))
+        .find(|p| p.is_dir())?;
+    let app = app.to_string_lossy();
+    Some(Client {
+        // -g keeps it behind whatever the player is looking at.
+        start: words(&["/usr/bin/open", "-g", "-a", &app, "--args", "-silent"]),
+        stop: words(&["/usr/bin/open", "-g", "steam://exit"]),
+        lasting: false,
+        check: Check::Succeeds(words(&["/usr/bin/pgrep", "-x", "steam_osx"])),
+    })
+}
+
+#[cfg(windows)]
+fn find_client() -> Option<Client> {
+    let program = ["ProgramFiles(x86)", "ProgramFiles"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|p| PathBuf::from(p).join("Steam").join("steam.exe"))
+        .chain(registered())
+        .find(|p| p.is_absolute() && p.is_file())?;
+    let program = program.to_string_lossy();
+    Some(Client {
+        start: words(&[&program, "-silent"]),
+        stop: words(&[&program, "-shutdown"]),
+        lasting: true,
+        check: windows_check("steam.exe"),
+    })
 }
 
 /// Where Steam says it was installed, if that's somewhere unusual.
 #[cfg(windows)]
 fn registered() -> Option<PathBuf> {
-    let output = std::process::Command::new("reg")
+    let output = std::process::Command::new(system_folder().join("reg.exe"))
         .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamExe"])
+        .current_dir(system_folder())
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -248,14 +289,66 @@ fn registered() -> Option<PathBuf> {
     Some(PathBuf::from(path.trim()))
 }
 
-#[cfg(not(windows))]
-fn registered() -> Option<PathBuf> {
-    None
+#[cfg(not(any(windows, target_os = "macos")))]
+fn find_client() -> Option<Client> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let find = |name: &str| {
+        std::env::split_paths(&path)
+            // A relative entry would depend on the current folder.
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(name))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+    let flatpak = [
+        dirs::home_dir().map(|h| h.join(".local/share/flatpak")),
+        Some("/var/lib/flatpak".into()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|p| p.join("app/com.valvesoftware.Steam").is_dir());
+    let steam = match find("steam") {
+        Some(steam) => vec![steam],
+        None if flatpak => vec![
+            find("flatpak")?,
+            "run".into(),
+            "com.valvesoftware.Steam".into(),
+        ],
+        None => return None,
+    };
+    let with = |word: &str| [steam.as_slice(), &[word.to_owned()]].concat();
+    Some(Client {
+        start: with("-silent"),
+        stop: with("-shutdown"),
+        lasting: true,
+        check: Check::Succeeds(words(&[&find("pgrep")?, "-x", "steam"])),
+    })
+}
+
+/// On the real thing: Windows always has this one running.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sees_running_programs() {
+        let client = |name: &str| Client {
+            start: Vec::new(),
+            stop: Vec::new(),
+            lasting: true,
+            check: windows_check(name),
+        };
+        assert!(client("svchost.exe").is_running().await);
+        assert!(!client("not-a-real-program.exe").is_running().await);
+        assert!(system_folder().join("tasklist.exe").is_file());
+        assert!(system_folder().join("reg.exe").is_file());
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// A pretend client: running means a file exists.
     fn pretend(folder: &Path) -> OfficialSteam {
@@ -267,7 +360,8 @@ mod tests {
         let client = Client {
             start: shell(format!("echo start >> '{log}'; touch '{file}'")),
             stop: shell(format!("echo stop >> '{log}'; rm '{file}'")),
-            check: shell(format!("test -e '{file}'")),
+            lasting: false,
+            check: Check::Succeeds(shell(format!("test -e '{file}'"))),
         };
         let timing = Timing {
             grace: Duration::from_millis(150),
