@@ -37,7 +37,8 @@ pub enum Page {
     Downloads,
     Settings,
     SignIn,
-    /// A page on Steam's site.
+    /// A page on Steam's site. Linux uses the player's own browser instead.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     Web,
 }
 
