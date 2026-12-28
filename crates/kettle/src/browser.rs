@@ -121,6 +121,14 @@ mod embedded {
             })
         }
 
+        /// Sign out of every site and forget what was stored. The page itself is
+        /// emptied too, so nothing of it can be seen again.
+        pub fn forget(&self) -> Result<()> {
+            // Emptied first, or the page could store something again.
+            self.view.load_html("")?;
+            Ok(self.view.clear_all_browsing_data()?)
+        }
+
         pub fn go(&self, url: &str) -> Result<()> {
             host(url).context("only secure pages can be opened here")?;
             Ok(self.view.load_url(url)?)

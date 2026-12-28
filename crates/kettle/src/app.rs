@@ -821,6 +821,40 @@ impl App {
     /// it isn't being looked at.
     #[cfg(any(target_os = "macos", windows))]
     fn manage_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // Signing out of Kettle signs out of Steam's site here as well. That
+        // needs a browser, so make a hidden one if none is open.
+        let signing_out = self
+            .model
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::SignOut));
+        if signing_out && self.backend.is_some() {
+            if self.web.browser.is_none() {
+                self.web.browser =
+                    Browser::open(ctx, frame, "https://store.steampowered.com/").ok();
+            }
+            let result = self.web.browser.as_ref().map(Browser::forget);
+            if !matches!(result, Some(Ok(()))) {
+                self.model
+                    .notify("Couldn't clear the store browser. Sign out on Steam's site too.");
+            }
+            // Kept a little longer, out of sight, while the system clears it.
+            self.web.left = Some(Instant::now());
+            self.web.forget_again = Some(Instant::now() + Duration::from_secs(2));
+        }
+        // Once more when the last requests are over, since those can still set
+        // cookies.
+        if let Some(due) = self.web.forget_again {
+            match due.checked_duration_since(Instant::now()) {
+                Some(rest) => ctx.request_repaint_after(rest),
+                None => {
+                    self.web.forget_again = None;
+                    if let Some(open) = &self.web.browser {
+                        let _ = open.forget();
+                    }
+                }
+            }
+        }
         let mut wanted = None;
         self.model.commands.retain(|command| match command {
             Command::Open(link) if browser::is_steam(link) => {
@@ -830,6 +864,7 @@ impl App {
             _ => true,
         });
         if let Some(link) = wanted.filter(|_| self.backend.is_some()) {
+            self.web.forget_again = None;
             let result = match &self.web.browser {
                 Some(open) => open.go(&link),
                 None => Browser::open(ctx, frame, &link).map(|b| self.web.browser = Some(b)),
@@ -983,6 +1018,8 @@ struct Web {
     browser: Option<Browser>,
     #[cfg(any(target_os = "macos", windows))]
     left: Option<Instant>,
+    #[cfg(any(target_os = "macos", windows))]
+    forget_again: Option<Instant>,
 }
 
 #[cfg(any(target_os = "macos", windows))]

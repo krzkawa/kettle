@@ -149,8 +149,54 @@ impl Engine {
         command
     }
 
+    /// Make the folder that holds the sign-in, readable only by its owner.
+    fn protect(&self) -> Result<()> {
+        let config = self.folder.join("config");
+        std::fs::create_dir_all(&config)
+            .with_context(|| format!("couldn't create {}", config.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    /// Run a command that reads text from its input. Unlike an argument, that
+    /// can't be seen by other people using the computer.
+    pub async fn tell(&self, arguments: &[&str], text: &str) -> Result<()> {
+        self.protect()?;
+        let mut child = self
+            .command(arguments)
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("couldn't start Aurelia")?;
+        let mut stdin = child.stdin.take().context("Aurelia has no input")?;
+        // It takes one line at a time.
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        stdin.write_all(format!("{line}\n").as_bytes()).await?;
+        // Closing the input tells it that was all.
+        drop(stdin);
+        let output = tokio::time::timeout(PATIENCE, child.wait_with_output())
+            .await
+            .context("Aurelia took too long to answer")??;
+        let output_text = String::from_utf8_lossy(&output.stdout);
+        for line in output_text.lines() {
+            if let Ok(event) = serde_json::from_str::<Value>(line)
+                && event["event"] == "error"
+            {
+                bail!(
+                    "{}",
+                    event["message"].as_str().unwrap_or("Steam refused it")
+                );
+            }
+        }
+        answer(&output_text, output.status.success()).map(|_| ())
+    }
+
     /// Run a command and read its answer.
     pub async fn ask<T: DeserializeOwned>(&self, arguments: &[&str]) -> Result<T> {
+        self.protect()?;
         let output = tokio::time::timeout(PATIENCE, self.command(arguments).output())
             .await
             .context("Aurelia took too long to answer")?
@@ -169,6 +215,7 @@ impl Engine {
         mut input: mpsc::UnboundedReceiver<String>,
         mut on_event: impl FnMut(Value),
     ) -> Result<Value> {
+        self.protect()?;
         let mut child = self
             .command(arguments)
             .envs(environment.iter().copied())
@@ -274,6 +321,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((seen, result["ok"].as_str()), (1, Some("12345 --json s")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_text_never_becomes_an_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("fake");
+        let script = "#!/bin/sh\necho \"$@\" > \"$AURELIA_CONFIG_DIR/arguments\"\ncat > \"$AURELIA_CONFIG_DIR/input\"\necho '{\"event\":\"closed\"}'\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = Engine::at(temp.path(), Some(program.clone()));
+        engine
+            .tell(&["chat", "open", "5"], "meet at\nnine")
+            .await
+            .unwrap();
+        let config = temp.path().join("config");
+        let read = |name| std::fs::read_to_string(config.join(name)).unwrap();
+        assert_eq!(read("arguments"), "--json chat open 5\n");
+        assert_eq!(read("input"), "meet at nine\n");
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let refuse = "#!/bin/sh\ncat >/dev/null\necho '{\"event\":\"error\",\"message\":\"not friends\"}'\necho '{\"event\":\"closed\"}'\n";
+        std::fs::write(&program, refuse).unwrap();
+        let error = engine.tell(&["chat", "open", "5"], "hi").await.unwrap_err();
+        assert_eq!(error.to_string(), "not friends");
     }
 
     #[test]

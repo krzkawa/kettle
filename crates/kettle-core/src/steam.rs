@@ -124,10 +124,8 @@ impl Engine {
     }
 
     pub async fn send_message(&self, friend: u64, text: &str) -> Result<()> {
-        // After the double dash nothing in the message can be taken as an option.
-        self.ask::<Value>(&["chat", "send", &friend.to_string(), "--", text])
-            .await?;
-        Ok(())
+        self.tell(&["chat", "open", &friend.to_string()], text)
+            .await
     }
 
     pub async fn achievements(&self, app: u32) -> Result<Vec<Achievement>> {
