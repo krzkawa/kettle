@@ -1,25 +1,23 @@
-//! Everything Kettle does with Steam, without the interface.
+//! What Kettle does behind its interface: talking to Aurelia, which does the
+//! Steam work, and reading Steam's public store.
 
 pub mod appinfo;
-pub mod auth;
-pub mod community;
-pub mod content;
+pub mod engine;
 pub mod kv;
 pub mod launch;
-pub mod library;
+mod paths;
 mod platform;
 pub mod session;
+pub mod steam;
 pub mod storage;
 pub mod store;
 mod webapi;
 
 pub use appinfo::AppInfo;
-pub use content::install;
-pub use library::Library;
+pub use engine::Engine;
 pub use platform::Os;
 pub use session::Session;
 pub use storage::Settings;
-pub use tokio_util::sync::CancellationToken;
 
 use anyhow::{Context, Result};
 use std::path::Path;

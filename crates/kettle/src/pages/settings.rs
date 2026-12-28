@@ -2,8 +2,8 @@ use crate::app::{Model, scroll_page};
 use crate::backend::{Command, Connection};
 use crate::widgets::{self, muted, secondary};
 use eframe::egui::{ComboBox, TextEdit, Ui};
+use kettle_core::Settings;
 use kettle_core::storage::Theme;
-use kettle_core::{Os, Settings};
 use std::path::PathBuf;
 use std::sync::mpsc;
 
@@ -88,7 +88,7 @@ impl View {
                 concat!(
                     "Kettle ",
                     env!("CARGO_PKG_VERSION"),
-                    ". An independent project, not affiliated with or endorsed by Valve."
+                    ". An independent project, not affiliated with or endorsed by Valve. The Steam work is done by Aurelia, by Drackrath and contributors."
                 ),
             );
         });
@@ -113,7 +113,7 @@ impl View {
         });
         muted(
             ui,
-            "New games install here. Games in the old folder stay where they are and reappear if you switch back.",
+            "New games install here. Games you already have stay where they are.",
         );
         ui.add_space(8.0);
 
@@ -165,21 +165,11 @@ impl View {
                     ui.selectable_value(&mut model.settings.speed_limit, limit, label(limit));
                 }
             });
-        muted(ui, "Applies to downloads you start from now on.");
-
-        if Os::current() != Os::Windows {
-            ui.add_space(8.0);
-            ui.label("Compatibility command for Windows games");
-            ui.add(
-                TextEdit::singleline(&mut model.settings.runner)
-                    .hint_text("wine")
-                    .desired_width(360.0),
-            );
-            muted(
-                ui,
-                "Kettle puts this in front of the game's program. Leave it empty if you don't use one.",
-            );
-        }
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut model.settings.sync_saves,
+            "Sync cloud saves before and after playing",
+        );
     }
 }
 
@@ -189,11 +179,14 @@ fn account(ui: &mut Ui, model: &mut Model) {
         Connection::SignedOut => {
             muted(ui, "You're not signed in.");
         }
-        Connection::Connecting { .. } => {
+        Connection::Connecting => {
             muted(ui, "Connecting to Steam…");
         }
-        Connection::Online { account, .. } | Connection::Offline { account, .. } => {
-            ui.label(format!("Signed in as {account}"));
+        Connection::Offline(reason) => {
+            muted(ui, format!("Can't reach Steam: {reason}"));
+        }
+        Connection::Online { name, .. } => {
+            ui.label(format!("Signed in as {name}"));
             muted(
                 ui,
                 "Change how you appear to friends from the menu at the top right.",

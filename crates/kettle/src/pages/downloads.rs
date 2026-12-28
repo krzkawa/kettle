@@ -3,35 +3,30 @@ use crate::backend::Command;
 use crate::theme::{RADIUS, palette, strong};
 use crate::widgets;
 use eframe::egui::{Align, Label, Layout, Rect, RichText, Role, Sense, Ui, WidgetInfo, pos2, vec2};
-use kettle_core::content::install::Stage;
 use kettle_core::{Os, format_bytes};
 
 /// One line on how a download is going.
 pub fn describe(download: &Download) -> String {
-    let now = download.snapshot();
+    let now = &download.progress;
     let sizes = format!("{} of {}", format_bytes(now.done), format_bytes(now.total));
     match &download.state {
-        DownloadState::Queued => "Waiting for the current download".into(),
         DownloadState::Paused if now.total == 0 => "Paused".into(),
         DownloadState::Paused => format!("Paused at {sizes}"),
-        DownloadState::Finished => format!("Finished, {}", format_bytes(now.total)),
+        DownloadState::Finished => "Finished".into(),
         DownloadState::Failed(error) => error.clone(),
-        DownloadState::Active => match now.stage {
-            Stage::Preparing => "Getting the file list…".into(),
-            Stage::Checking => format!("Checking files, {sizes}"),
-            Stage::Finishing => "Finishing…".into(),
-            Stage::Downloading => {
-                let speed = download.speed.bytes_per_second;
-                if speed < 1.0 {
-                    return sizes;
-                }
-                let left = now.total.saturating_sub(now.done) as f64 / speed;
-                format!(
+        DownloadState::Active => match now.state.as_str() {
+            "queued" => "Waiting for another download".into(),
+            "verifying" => format!("Checking files, {sizes}"),
+            "moving" => "Putting files in place…".into(),
+            _ if now.total == 0 => "Getting ready…".into(),
+            _ => match now.seconds_left {
+                Some(left) if now.speed >= 1.0 => format!(
                     "{sizes} at {}/s, {} left",
-                    format_bytes(speed as u64),
-                    duration(left)
-                )
-            }
+                    format_bytes(now.speed as u64),
+                    duration(left as f64)
+                ),
+                _ => sizes,
+            },
         },
     }
 }
@@ -53,7 +48,7 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
             widgets::empty(
                 ui,
                 "No downloads",
-                "Games you install show up here. They download one at a time, and you can pause whenever you like.",
+                "Games you install show up here. You can pause them whenever you like.",
             );
             return;
         }
@@ -63,6 +58,8 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
         let mut clear = None;
         for download in &model.downloads {
             let app = download.app;
+            let installed = model.games.get(&app).is_some_and(|g| g.installed());
+            let os = model.default_os(app).unwrap_or(Os::current());
             let p = palette(ui);
             ui.horizontal(|ui| {
                 let header = model.store.get(&app).and_then(|s| s.header.clone());
@@ -79,24 +76,23 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let button = match download.state {
-                        DownloadState::Queued | DownloadState::Active => "Pause",
+                        DownloadState::Active => "Pause",
                         DownloadState::Paused => "Resume",
                         DownloadState::Failed(_) => "Try again",
                         DownloadState::Finished => "Clear",
                     };
                     if widgets::secondary(ui, button).clicked() {
                         match download.state {
-                            DownloadState::Queued | DownloadState::Active => {
+                            DownloadState::Active => {
                                 commands.push(Command::Pause(app));
                             }
                             DownloadState::Finished => clear = Some(app),
                             _ => {
-                                let os = model
-                                    .games
-                                    .get(&app)
-                                    .and_then(|g| g.ours.as_ref())
-                                    .map_or(Os::current(), |o| o.os);
-                                commands.push(Command::Install { app, os });
+                                commands.push(if installed {
+                                    Command::Update(app)
+                                } else {
+                                    Command::Install { app, os }
+                                });
                             }
                         }
                     }
@@ -112,8 +108,7 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
                             open = Some(app);
                         }
                         if download.busy() || download.state == DownloadState::Paused {
-                            let now = download.snapshot();
-                            let fraction = now.done as f32 / now.total.max(1) as f32;
+                            let fraction = download.fraction();
                             widgets::progress_bar(ui, fraction, &download.name);
                         }
                         let failed = matches!(download.state, DownloadState::Failed(_));

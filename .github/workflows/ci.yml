@@ -47,6 +47,4 @@ jobs:
         with:
           name: kettle-${{ matrix.name }}
           if-no-files-found: error
-          path: |
-            target/release/kettle${{ matrix.name == 'Windows' && '.exe' || '' }}
-            target/release/kettle-cli${{ matrix.name == 'Windows' && '.exe' || '' }}
+          path: target/release/kettle${{ matrix.name == 'Windows' && '.exe' || '' }}

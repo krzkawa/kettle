@@ -1,11 +1,10 @@
 //! The player's own page, and ways into the community on the web.
 
 use crate::app::{Model, Page, scroll_page};
-use crate::backend::Command;
+use crate::backend::{Command, Connection};
 use crate::theme::{palette, regular, strong};
 use crate::widgets::{self, fact, muted, secondary};
 use eframe::egui::{Label, RichText, Sense, TextEdit, Ui, vec2};
-use kettle_core::community::parse_friend_code;
 
 #[derive(Default)]
 pub struct View {
@@ -24,8 +23,11 @@ impl View {
         };
         scroll_page(ui, "profile", |ui| {
             ui.set_max_width(860.0);
-            let name = model.friend_name(me);
-            let avatar = model.person(me).and_then(|p| p.avatar.clone());
+            let name = match &model.connection {
+                Connection::Online { name, .. } => name.clone(),
+                _ => String::new(),
+            };
+            let avatar: Option<String> = None;
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
                 let images = &mut model.images;
@@ -62,15 +64,13 @@ impl View {
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.code)
-                        .hint_text("Friend code or SteamID")
+                        .hint_text("Friend code or profile link")
                         .desired_width(230.0),
                 );
-                let id = parse_friend_code(&self.code).filter(|id| *id != me);
-                ui.add_enabled_ui(id.is_some(), |ui| {
-                    if let Some(id) = id
-                        && secondary(ui, "Send request").clicked()
-                    {
-                        model.send(Command::AddFriend(id));
+                let code = self.code.trim().to_owned();
+                ui.add_enabled_ui(!code.is_empty(), |ui| {
+                    if secondary(ui, "Send request").clicked() {
+                        model.send(Command::AddFriend(code));
                         self.code.clear();
                     }
                 });

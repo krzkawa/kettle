@@ -2,15 +2,11 @@
 //! person here is made up.
 
 use crate::app::{Download, DownloadState, Model, Page, Speed};
-use crate::backend::{Connection, Update};
+use crate::backend::{Connection, Progress, Update};
 use crate::pages::{friends, sign_in};
-use kettle_core::community::{Achievement, FriendsWhoPlay, Group};
-use kettle_core::content::install::Progress;
-use kettle_core::library::Installed;
-use kettle_core::session::{ChatMessage, Event, OwnedGame, Persona, Presence};
+use kettle_core::AppInfo;
+use kettle_core::steam::{Achievement, ChatMessage, Game, Persona, Presence};
 use kettle_core::store::{News, StoreItem};
-use kettle_core::{AppInfo, Os};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Our own id.
@@ -50,55 +46,31 @@ pub fn fill(
 
     if page != Some("sign-in") {
         updates.push(Update::Connection(Connection::Online {
-            account: "demo".into(),
+            name: "demo".into(),
             steam_id: ME,
         }));
     } else {
         updates.push(Update::Connection(Connection::SignedOut));
     }
     let id = |index: usize| 101 + index as u32 * 7;
-    updates.push(Update::Games(
-        GAMES
-            .iter()
-            .enumerate()
-            .map(|(i, (name, minutes, days))| OwnedGame {
-                id: id(i),
-                name: (*name).into(),
-                minutes_played: *minutes,
-                minutes_recent: 0,
-                last_played: if *minutes > 0 {
-                    now - days * 86400 - 5000
-                } else {
-                    0
-                },
-            })
-            .collect(),
-    ));
-    updates.push(Update::Installed {
-        ours: [0, 1, 4, 8]
-            .map(|i| Installed {
-                id: id(i),
-                name: GAMES[i].0.into(),
-                folder: GAMES[i].0.into(),
-                os: Os::current(),
-                language: "english".into(),
-                build_id: 1,
-                branch: "public".into(),
-                depots: Default::default(),
-                size: 4_300_000_000 + 900_000_000 * i as u64,
-                complete: true,
-                launch: Vec::new(),
-                files: Default::default(),
-            })
-            .into(),
-        steam: Vec::new(),
-    });
-    updates.push(Update::Outdated(id(4)));
-    updates.push(Update::Achievements {
-        app: id(0),
-        unlocked: 23,
-        total: 41,
-    });
+    let mut games: Vec<_> = GAMES
+        .iter()
+        .enumerate()
+        .map(|(i, (name, minutes, days))| Game {
+            id: id(i),
+            name: (*name).into(),
+            playtime_forever_minutes: Some(*minutes),
+            last_played: (*minutes > 0).then(|| now - days * 86400 - 5000),
+            is_owned: true,
+            ..Game::default()
+        })
+        .collect();
+    for i in [0, 1, 4, 8] {
+        games[i].is_installed = true;
+        games[i].install_path = Some(format!("/Games/Kettle/{}", GAMES[i].0).into());
+        games[i].update_available = i == 4;
+    }
+    updates.push(Update::Games(games));
     let item = |id, name: &str, price: &str, discount| {
         StoreItem {
         id,
@@ -155,26 +127,24 @@ pub fn fill(
         ("deck_the_halls", Presence::Offline, None),
         ("Priya", Presence::Offline, None),
     ];
-    let ids: Vec<u64> = (1..=people.len() as u64).collect();
-    updates.push(Update::Social(Event::Friends {
-        ids: ids.clone(),
-        removed: Vec::new(),
-        requests: vec![50],
-        full: true,
-    }));
-    updates.push(Update::Social(Event::Personas(
-        people
-            .iter()
-            .zip(ids)
-            .map(|((name, presence, game), steam_id)| Persona {
-                steam_id,
-                name: Some((*name).into()),
-                presence: *presence,
-                game: game.map(Into::into),
-                ..Persona::default()
-            })
-            .collect(),
-    )));
+    let person = |steam_id, name: &str, presence, game: Option<&str>| Persona {
+        steam_id,
+        name: Some(name.into()),
+        presence,
+        game: game.map(Into::into),
+        ..Persona::default()
+    };
+    let mut list: Vec<_> = people
+        .iter()
+        .zip(1..)
+        .map(|((name, presence, game), id)| person(id, name, *presence, *game))
+        .collect();
+    list[1].game_id = id(0);
+    list.push(Persona {
+        asking: true,
+        ..person(50, "Harriet", Presence::Offline, None)
+    });
+    updates.push(Update::Friends(list));
     let lines = [
         (false, 95, "did you get past the drawbridge yet"),
         (true, 94, "Finally! You have to ring the bell twice."),
@@ -191,13 +161,10 @@ pub fn fill(
         friend: 1,
         messages: lines
             .iter()
-            .enumerate()
-            .map(|(i, (mine, minutes, text))| ChatMessage {
-                friend: 1,
+            .map(|(mine, minutes, text)| ChatMessage {
                 mine: *mine,
                 text: (*text).into(),
                 time: now - minutes * 60,
-                ordinal: i as u32,
             })
             .collect(),
     });
@@ -224,9 +191,9 @@ pub fn fill(
         description: description.into(),
         icon: None,
         unlocked,
-        rarity: "18.4".into(),
+        rarity: Some(18.4),
     };
-    updates.push(Update::AchievementList {
+    updates.push(Update::Achievements {
         app: id(0),
         list: vec![
             achievement("First light", "Light every lamp on the pier", true),
@@ -236,33 +203,17 @@ pub fn fill(
             achievement("Last post", "Hidden until you unlock it", false),
         ],
     });
-    updates.push(Update::WhoPlays {
-        app: id(0),
-        friends: FriendsWhoPlay {
-            playing: vec![2],
-            recent: vec![(1, 340)],
-            ever: vec![(4, 5100)],
-        },
-    });
-    updates.push(Update::Groups(vec![Group {
-        id: 9,
-        name: "Tuesday co-op".into(),
-        members_online: 4,
-        channels: vec![(1, "Home".into()), (2, "planning".into())],
-    }]));
     model.settings.favourites = [id(0), id(2)].into();
     let evenings = [id(4), id(10), id(13)].into();
     let collections = &mut model.settings.collections;
     collections.insert("Short evenings".into(), evenings);
 
     for update in updates {
-        model.apply(update, form, Some(1));
+        model.apply(update, form);
     }
-    model.unread.insert(3, 2);
 
     for (i, state, done) in [
         (3, DownloadState::Active, 62),
-        (12, DownloadState::Queued, 0),
         (6, DownloadState::Paused, 35),
         (1, DownloadState::Finished, 100),
     ] {
@@ -270,7 +221,13 @@ pub fn fill(
         model.downloads.push(Download {
             app: id(i),
             name: GAMES[i].0.into(),
-            progress: Arc::new(Progress::sample(total * done / 100, total)),
+            progress: Progress {
+                done: total * done / 100,
+                total,
+                speed: 38_000_000.0,
+                seconds_left: Some(60),
+                ..Progress::default()
+            },
             state,
             speed: Speed {
                 bytes_per_second: 38_000_000.0,
@@ -283,15 +240,6 @@ pub fn fill(
         });
     }
     model.details.insert(id(0), AppInfo::default());
-    model.achievements.insert(id(0), (3, 5));
-    for (id, name) in [(ME, "demo"), (50, "Harriet")] {
-        let person = Persona {
-            steam_id: id,
-            name: Some(name.into()),
-            ..Persona::default()
-        };
-        model.others.insert(id, person);
-    }
 
     chat.open = Some(1);
     form.show_qr("https://example.com/this-is-only-a-demo");

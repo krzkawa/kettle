@@ -1,6 +1,6 @@
 # Kettle
 
-An unofficial Steam client written in Rust, for macOS, Windows and Linux. It's a native app with no web views, and it talks to Steam directly.
+A small desktop app for your Steam library, for macOS, Windows and Linux. Kettle is the window; [Aurelia](https://github.com/Drackrath/Aurelia) does the Steam work behind it.
 
 ![The library](docs/library.png)
 
@@ -10,46 +10,36 @@ An unofficial Steam client written in Rust, for macOS, Windows and Linux. It's a
 
 The games and people in these pictures are made up. Run `kettle --demo` to explore the same sample data yourself.
 
-## What it does
+## How it fits together
 
-**Library**
-- Game list with search, sorting, favourites, your own collections, and hidden games
-- Game pages with playtime, news, achievements, friends who play, DLC, player counts and cloud saves
-- Install, update, repair, pause and resume, with every downloaded piece checked against Steam's hashes
-- Beta branches, a download speed limit, and a live speed graph
-- Launch arguments and compatibility commands for each game
-- Programs from outside Steam, and games the official client installed
+[Aurelia](https://github.com/Drackrath/Aurelia), by Drackrath and contributors, is a command-line Steam client. Kettle runs it as a separate program and shows its answers in a window. It handles signing in, your library, installing, starting games, cloud saves, the Workshop, friends and chat.
 
-**Store**
-- Featured games, search, screenshots, prices, reviews and your wishlist
-- Free games can be added in the app; buying opens Steam's website
+The first time you open Kettle, it offers to download Aurelia 0.7.1 from Aurelia's own releases, about 15 MB. The file is only used if its SHA-256 matches the one written into Kettle. It gets its own settings folder, apart from any other copy you have.
 
-**Community**
-- Friends with presence, nicknames, requests and one-to-one chat
-- Group chats
-- Workshop browsing, search and subscriptions
-- Online, away, invisible and offline status
+Kettle itself does the store pages, news, artwork, collections, and programs from outside Steam.
 
-Sign in with a QR code or your password, with Steam Guard by app, code or email. There's also `kettle-cli` for the terminal.
+## What you can do
 
-## What it doesn't do
+- Sign in with a QR code or password, and Steam Guard
+- Search, sort and group your games, with favourites, collections and hidden games
+- Install, update, repair, pause and uninstall, with a speed limit and graph
+- Play and stop games, switch to beta branches, and add programs from outside Steam
+- Sync cloud saves, by hand or around playing
+- See achievements, news, DLC and which friends are playing
+- Browse the Workshop, install items and subscribe
+- Chat with friends and answer friend requests
+- Browse the store, your wishlist and search
 
-- **Replace Steam for games that need it.** Many games use Steam's own features or copy protection and expect the official client to be running. Kettle doesn't work around that. Games that don't depend on Steam start on their own.
-- **Sync cloud saves.** Kettle lists them and can save you a copy, but never changes them. Uploading stays out until it can be tested without risking anyone's saves.
-- **Download Workshop items.** Subscriptions are saved to your account, and the official client fetches the items.
-- The in-game overlay, voice chat, Remote Play, streaming, controller settings, recording, family sharing and password-protected branches.
-- Inventory, trading, the market, badges and screenshots open in your browser instead.
-- Install Windows redistributables such as DirectX, or bundle Wine or Proton.
+**Buying** happens on Steam's own pages. On macOS and Windows they open in a small browser inside Kettle that uses the web engine your system already has. The site's address is always shown, and Kettle never reads or fills in the page. On Linux they open in your normal browser.
 
-## Status
+## What to know first
 
-This is an early version. These have been tested against live Steam without an account: the store, search, news, player counts, app details, QR code creation, downloads, resume, repair and uninstall.
-
-Everything that needs a signed-in account is written to Steam's protocol but **has not been tested with a real account yet**. That covers finishing sign-in, your library, achievements, chat, friends, the wishlist, the Workshop, cloud saves and downloading games you own. Please open an issue if something breaks.
-
-File lists are checked for the right game and version, but not yet against Valve's signature.
-
-Steam's subscriber agreement may not cover third-party clients, so use it at your own discretion.
+- **This is an early version.** The store, news, app details, the sign-in QR code and the store browser have been tried against live Steam. Everything after signing in **has not been tested with a real account yet**. Please open an issue if something breaks.
+- **Some games need the official client.** Kettle and Aurelia don't work around copy protection or anti-cheat.
+- **Aurelia changes Steam's files** if you have the official client installed. Read [its warning](https://github.com/Drackrath/Aurelia#readme) first, and back up saves you care about.
+- **Uninstalling a game** removes its whole folder.
+- Group chats, voice, the overlay and Remote Play aren't here. New chat messages appear only in the conversation you have open.
+- Steam's subscriber agreement may not cover third-party clients, so use it at your own discretion.
 
 ## Build
 
@@ -59,43 +49,17 @@ You need [Rust](https://rustup.rs) 1.95 or newer and a C compiler.
 cargo run --release
 ```
 
-On Debian or Ubuntu, install a compiler first with `sudo apt install build-essential cmake`. Staying signed in on Linux needs a password store such as GNOME Keyring or KWallet.
+On Debian or Ubuntu, first run `sudo apt install build-essential cmake`.
 
 Each push is also built for all three systems; look for the artifacts on the latest run under Actions. Those builds aren't code-signed, so macOS and Windows will warn about them.
 
-## Command line
-
-```bash
-cargo run --release -p kettle-cli -- --help
-```
-
-`login`, `games`, `install`, `play`, `search` and more. Some free tools can be downloaded without an account, for example the Steamworks redistributables:
-
-```bash
-cargo run --release -p kettle-cli -- --anonymous install 1007 --os linux --library ./games
-```
-
-## Where things are kept
-
-| | |
-|---|---|
-| Sign-in token | Your system's password store. Never in a plain file |
-| Password | Not kept. It's encrypted with Steam's key before being sent |
-| Games | A `Kettle` folder in your user data folder, changeable in Settings |
-| Settings and artwork | Your user config and cache folders |
-
-Uninstalling deletes only the files Kettle downloaded, so saves and mods in a game's folder survive.
-
-Set `KETTLE_LOG=debug` to see what's going on.
+To use your own build of Aurelia, set `KETTLE_AURELIA` to its path. Set `KETTLE_LOG=debug` to see what's going on.
 
 ## Code
 
-- `crates/kettle-core`: sign-in, session, app metadata, downloads, library and launching
-- `crates/kettle`: the desktop app, built with [egui](https://github.com/emilk/egui)
-- `crates/kettle-cli`: the terminal client
-
-The connection to Steam is built on [steam-vent](https://codeberg.org/steam-vent/steam-vent).
+- `crates/kettle`: the app, built with [egui](https://github.com/emilk/egui)
+- `crates/kettle-core`: talking to Aurelia, and reading Steam's public store
 
 ## Licence
 
-MIT. Kettle is an independent project, not affiliated with or endorsed by Valve. Steam is a trademark of Valve Corporation.
+Kettle is MIT licensed. Aurelia is a separate program under GPL-3.0-or-later; none of its code is in this repository. Kettle is an independent project, not affiliated with or endorsed by Valve or Aurelia. Steam is a trademark of Valve Corporation.

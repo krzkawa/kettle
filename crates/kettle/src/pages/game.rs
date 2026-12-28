@@ -9,6 +9,8 @@ use eframe::egui::{
     Align, Color32, ComboBox, CornerRadius, Frame, Label, Layout, Margin, Mesh, RichText,
     ScrollArea, Sense, Shape, Stroke, TextEdit, Ui, pos2, vec2,
 };
+use kettle_core::appinfo::PUBLIC;
+use kettle_core::steam::WorkshopItem;
 use kettle_core::{Os, format_bytes};
 
 pub fn show(ui: &mut Ui, model: &mut Model, app: u32) {
@@ -98,8 +100,7 @@ fn hero(ui: &mut Ui, model: &mut Model, app: u32) {
 
 fn play_bar(ui: &mut Ui, model: &mut Model, app: u32) {
     if let Some(download) = model.download(app).filter(|d| d.busy()) {
-        let now = download.snapshot();
-        let fraction = now.done as f32 / now.total.max(1) as f32;
+        let fraction = download.fraction();
         let text = super::downloads::describe(download);
         ui.horizontal(|ui| {
             if secondary(ui, "Pause").clicked() {
@@ -138,18 +139,20 @@ fn action(ui: &mut Ui, model: &mut Model, app: u32) {
     };
     let installed = game.installed();
     if model.running.contains(&app) {
-        ui.add_enabled_ui(false, |ui| secondary(ui, "Running"));
+        if game.shortcut {
+            ui.add_enabled_ui(false, |ui| secondary(ui, "Running"));
+        } else if secondary(ui, "Stop").clicked() {
+            model.send(Command::Stop(app));
+        }
     } else if installed {
-        let os = game.ours.as_ref().map_or(Os::current(), |o| o.os);
         if model.needs_update(app) {
             ui.add_enabled_ui(model.online(), |ui| {
                 if primary(ui, "Update").clicked() {
-                    model.send(Command::Install { app, os });
+                    model.send(Command::Update(app));
                 }
             });
         } else if primary(ui, "Play").clicked() {
-            let option = super::properties::launch_option(ui.ctx(), app);
-            model.send(Command::Play { app, option });
+            model.send(Command::Play(app));
         }
     } else {
         install_button(ui, model, app);
@@ -157,8 +160,10 @@ fn action(ui: &mut Ui, model: &mut Model, app: u32) {
 }
 
 fn install_button(ui: &mut Ui, model: &mut Model, app: u32) {
-    let partial = model.games.get(&app).and_then(|g| g.ours.as_ref());
-    let previous = partial.map(|o| o.os);
+    let paused = matches!(
+        model.download(app).map(|d| &d.state),
+        Some(DownloadState::Paused)
+    );
     let disabled = |ui: &mut Ui, why: &str| {
         ui.add_enabled_ui(false, |ui| secondary(ui, "Install"));
         muted(ui, why);
@@ -170,21 +175,17 @@ fn install_button(ui: &mut Ui, model: &mut Model, app: u32) {
         return disabled(ui, "Checking what's available…");
     };
     let platforms = info.platforms(&model.settings.language);
-    let Some(default) = previous.or(model.default_os(app)) else {
+    let Some(default) = model.default_os(app) else {
         return disabled(ui, "Nothing to download");
     };
     // The choice lives with the button, for as long as the app is open.
     let key = ui.scope_id().with(("version", app));
     let mut os = ui.data(|d| d.get_temp(key)).unwrap_or(default);
-    let label = if previous.is_some() {
-        "Resume"
-    } else {
-        "Install"
-    };
+    let label = if paused { "Resume" } else { "Install" };
     if primary(ui, label).clicked() {
         model.send(Command::Install { app, os });
     }
-    if platforms.len() > 1 && previous.is_none() {
+    if platforms.len() > 1 {
         ComboBox::from_id_salt("version")
             .selected_text(os.to_string())
             .width(96.0)
@@ -196,13 +197,10 @@ fn install_button(ui: &mut Ui, model: &mut Model, app: u32) {
         ui.data_mut(|d| d.insert_temp(key, os));
     }
     if os != Os::current() {
-        let runner = model.settings.runner_for(app);
-        let note = if os == Os::Windows && !runner.is_empty() {
-            format!("Runs with {runner}")
-        } else if os == Os::Windows {
-            "Windows only. Needs a compatibility command".into()
+        let note = if os == Os::Windows {
+            "Windows version. Needs Wine or Proton to run here"
         } else {
-            format!("Won't run on {}", Os::current())
+            "This version won't run on this computer"
         };
         muted(ui, note);
     }
@@ -267,21 +265,16 @@ fn facts(ui: &mut Ui, model: &Model, app: u32) {
     if game.owned {
         fact(ui, "Playtime", &widgets::playtime(game.minutes_played));
     }
-    if let Some((unlocked, total)) = model.achievements.get(&app) {
-        fact(ui, "Achievements", &format!("{unlocked} of {total}"));
+    if let Some(list) = model.achievement_lists.get(&app).filter(|l| !l.is_empty()) {
+        let unlocked = list.iter().filter(|a| a.unlocked).count();
+        fact(ui, "Achievements", &format!("{unlocked} of {}", list.len()));
     }
-    let size = match (&game.ours, &game.steam) {
-        (Some(ours), _) if ours.complete => Some(ours.size),
-        (_, Some(steam)) => Some(steam.size),
-        _ => model.details.get(&app).and_then(|info| {
-            let os = model.default_os(app)?;
-            let branch = model.settings.branch(app);
-            Some(info.size_on(os, &model.settings.language, branch))
-        }),
-    };
+    let size = model.details.get(&app).and_then(|info| {
+        let branch = game.installed.as_ref().map_or(PUBLIC, |i| &i.branch);
+        Some(info.size_on(model.default_os(app)?, &model.settings.language, branch))
+    });
     if let Some(size) = size.filter(|s| *s > 0) {
-        let label = if game.installed() { "On disk" } else { "Needs" };
-        fact(ui, label, &format_bytes(size));
+        fact(ui, "Size", &format_bytes(size));
     }
 }
 
@@ -391,26 +384,17 @@ fn workshop(ui: &mut Ui, model: &mut Model, app: u32) {
         }
         ui.data_mut(|d| d.insert_temp(key, search));
     });
-    let Some(found) = model.workshop.get(&app) else {
+    let Some(items) = model.workshop.get(&app).cloned() else {
         muted(ui, "Loading…");
         return;
     };
-    let mine: Vec<u64> = found.subscribed.iter().map(|i| i.id).collect();
-    let mut items = found.subscribed.clone();
-    items.extend(
-        found
-            .popular
-            .iter()
-            .filter(|i| !mine.contains(&i.id))
-            .cloned(),
-    );
     if items.is_empty() {
         muted(ui, "Nothing here.");
         return;
     }
     muted(
         ui,
-        "Subscriptions are saved to your account. The official client downloads the items.",
+        "Install puts an item in the game. Subscribing also saves it to your account.",
     );
     for item in items.iter().take(40) {
         ui.horizontal(|ui| {
@@ -418,31 +402,47 @@ fn workshop(ui: &mut Ui, model: &mut Model, app: u32) {
             let url = item.preview.as_deref();
             widgets::art(ui, &mut model.images, art, RADIUS, item.id as u32, "", url);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let subscribed = mine.contains(&item.id);
-                let label = if subscribed {
-                    "Unsubscribe"
-                } else {
-                    "Subscribe"
-                };
-                if secondary(ui, label).clicked() {
-                    model.send(Command::WorkshopSubscribe {
-                        app,
-                        item: item.id,
-                        subscribe: !subscribed,
-                    });
-                }
+                workshop_actions(ui, model, app, item);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     ui.add(Label::new(RichText::new(&item.title).font(strong(14.0))).truncate());
                     let text = RichText::new(&item.summary).color(palette(ui).muted);
                     ui.add(Label::new(text.font(regular(12.5))).truncate());
-                    let count = format!("{} subscribers", item.subscribers);
-                    ui.label(RichText::new(count).font(regular(12.5)));
                 });
             });
         });
     }
+}
+
+fn workshop_actions(ui: &mut Ui, model: &mut Model, app: u32, item: &WorkshopItem) {
+    let (id, subscribe) = (item.id, !item.subscribed);
+    if model.workshop_busy == Some(id) {
+        ui.spinner();
+        return;
+    }
+    ui.add_enabled_ui(model.workshop_busy.is_none(), |ui| {
+        let label = if subscribe {
+            "Subscribe"
+        } else {
+            "Unsubscribe"
+        };
+        if secondary(ui, label).clicked() {
+            model.send(Command::WorkshopSubscribe {
+                app,
+                item: id,
+                subscribe,
+            });
+        }
+        if !item.installed || item.outdated {
+            let label = if item.outdated { "Update" } else { "Install" };
+            if secondary(ui, label).clicked() {
+                model.send(Command::WorkshopInstall { app, item: id });
+            }
+        } else if secondary(ui, "Remove").clicked() {
+            model.send(Command::WorkshopUninstall { app, item: id });
+        }
+    });
 }
 
 fn side(ui: &mut Ui, model: &mut Model, app: u32) {
@@ -458,33 +458,15 @@ fn side(ui: &mut Ui, model: &mut Model, app: u32) {
 }
 
 fn friends(ui: &mut Ui, model: &mut Model, app: u32) {
-    let Some(who) = model.who_plays.get(&app) else {
-        return;
-    };
-    let mut people: Vec<(u64, String)> = who
-        .playing
-        .iter()
-        .map(|id| (*id, "Playing now".to_owned()))
-        .collect();
-    for (id, minutes) in &who.recent {
-        people.push((*id, format!("{} recently", widgets::playtime(*minutes))));
-    }
-    for (id, minutes) in &who.ever {
-        people.push((*id, format!("{} in total", widgets::playtime(*minutes))));
-    }
-    let mut seen = Vec::new();
-    people.retain(|(id, _)| {
-        let new = !seen.contains(id) && model.friends.contains_key(id);
-        seen.push(*id);
-        new
-    });
+    let playing = model.friends.values().filter(|f| f.game_id == app);
+    let people: Vec<(u64, &str)> = playing.map(|f| (f.steam_id, "Playing now")).collect();
     if people.is_empty() {
         return;
     }
-    widgets::subtitle(ui, "Friends who play");
+    widgets::subtitle(ui, "Friends playing");
     for (id, note) in people.iter().take(6) {
         let name = model.friend_name(*id);
-        let avatar = model.person(*id).and_then(|p| p.avatar.clone());
+        let avatar = model.friends.get(id).and_then(|p| p.avatar.clone());
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
             let images = &mut model.images;
@@ -501,7 +483,7 @@ fn friends(ui: &mut Ui, model: &mut Model, app: u32) {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add(Label::new(&name).truncate());
                 let color = palette(ui).muted;
-                ui.label(RichText::new(note).font(regular(12.5)).color(color));
+                ui.label(RichText::new(*note).font(regular(12.5)).color(color));
             });
         });
     }
@@ -541,10 +523,10 @@ fn achievements(ui: &mut Ui, model: &mut Model, app: u32) {
                 ui.add(Label::new(name).truncate());
                 let text = RichText::new(&item.description).font(regular(12.5));
                 ui.add(Label::new(text.color(p.muted)).truncate())
-                    .on_hover_text(format!(
-                        "{} ({}% of players)",
-                        item.description, item.rarity
-                    ));
+                    .on_hover_text(match item.rarity {
+                        Some(share) => format!("{} ({share:.1}% of players)", item.description),
+                        None => item.description.clone(),
+                    });
             });
         });
     }
@@ -561,8 +543,8 @@ fn cloud(ui: &mut Ui, model: &mut Model, app: u32) {
     let Some(files) = model.cloud.get(&app).filter(|f| !f.is_empty()) else {
         return;
     };
-    let size: u64 = files.iter().map(|f| u64::from(f.size)).sum();
-    let newest = files.iter().map(|f| f.time).max().unwrap_or_default();
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    let newest = files.iter().map(|f| f.timestamp).max().unwrap_or_default();
     widgets::subtitle(ui, "Cloud saves");
     let count = files.len();
     let s = if count == 1 { "" } else { "s" };
@@ -576,13 +558,11 @@ fn cloud(ui: &mut Ui, model: &mut Model, app: u32) {
             ),
         );
     }
-    if secondary(ui, "Save a copy")
-        .on_hover_text(
-            "Puts copies in your Documents folder. Your cloud and game saves aren't changed.",
-        )
+    if secondary(ui, "Sync now")
+        .on_hover_text("If a save changed both here and in the cloud, neither is touched")
         .clicked()
     {
-        model.send(Command::CopyCloudFiles(app));
+        model.send(Command::SyncCloud(app));
     }
     ui.add_space(18.0);
 }

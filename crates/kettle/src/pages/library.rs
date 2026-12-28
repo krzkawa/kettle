@@ -1,4 +1,4 @@
-use crate::app::{Game, Model, Page, scroll_page};
+use crate::app::{DownloadState, Game, Model, Page, scroll_page};
 use crate::backend::{Command, Connection};
 use crate::theme::{RADIUS, palette, regular, strong};
 use crate::widgets::{self, focus_ring};
@@ -212,7 +212,7 @@ impl View {
     }
 
     fn explain_empty(&self, ui: &mut Ui, model: &Model) {
-        let connecting = matches!(model.connection, Connection::Connecting { .. });
+        let connecting = matches!(model.connection, Connection::Connecting);
         let (heading, body) = if !self.search.trim().is_empty() {
             ("No matches", "No game in your library has that name.")
         } else if self.show_hidden {
@@ -408,8 +408,7 @@ fn status(id: u32, model: &Model) -> (String, bool) {
         return ("Running".into(), true);
     }
     if let Some(download) = model.download(id).filter(|d| d.busy()) {
-        let now = download.snapshot();
-        let percent = now.done * 100 / now.total.max(1);
+        let percent = (download.fraction() * 100.0) as u32;
         return (format!("Installing, {percent}%"), true);
     }
     if model.needs_update(id) {
@@ -418,7 +417,10 @@ fn status(id: u32, model: &Model) -> (String, bool) {
     if game.installed() {
         return ("Installed".into(), true);
     }
-    if game.ours.is_some() {
+    if model
+        .download(id)
+        .is_some_and(|d| d.state == DownloadState::Paused)
+    {
         return ("Paused".into(), false);
     }
     (widgets::playtime(game.minutes_played), false)
@@ -436,7 +438,7 @@ pub fn menu_items(ui: &mut Ui, model: &mut Model, id: u32) {
     };
     let (installed, shortcut) = (game.installed(), game.shortcut);
     if installed && !model.running.contains(&id) && ui.button("Play").clicked() {
-        model.send(Command::Play { app: id, option: 0 });
+        model.send(Command::Play(id));
     }
     if !installed && ui.button("Install…").clicked() {
         model.go(Page::Game(id));

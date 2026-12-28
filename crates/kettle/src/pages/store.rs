@@ -265,18 +265,23 @@ fn purchase(ui: &mut Ui, model: &mut Model, app: u32, item: &StoreItem) {
                         if widgets::primary(ui, "Go to library").clicked() {
                             model.go(Page::Game(app));
                         }
-                    } else if item.free && model.online() {
-                        if widgets::primary(ui, "Add to library").clicked() {
-                            model.send(Command::AddFreeGame(app));
-                        }
-                    } else if widgets::primary(ui, "View on Steam").clicked() {
+                    } else if widgets::primary(
+                        ui,
+                        if item.free {
+                            "Get it on Steam"
+                        } else {
+                            "Buy on Steam"
+                        },
+                    )
+                    .clicked()
+                    {
                         model.send(Command::Open(store::page_link(app)));
                     }
                     price(ui, model, app, item);
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.add(Label::new(RichText::new(&item.name).font(strong(16.0))).truncate());
                         if !item.free && !model.games.contains_key(&app) {
-                            widgets::muted(ui, "Buying happens on Steam's website.");
+                            widgets::muted(ui, "You sign in and pay on Steam's own page.");
                         }
                     });
                 });

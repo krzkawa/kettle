@@ -1,15 +1,10 @@
-//! Settings on disk, and the sign-in token in the system's password store.
+//! Kettle's own settings. The sign-in is Aurelia's to keep.
 
-use crate::appinfo::PUBLIC;
-use crate::auth::Credentials;
 use crate::write_atomically;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-
-const KEYRING_SERVICE: &str = "kettle-steam-client";
-const KEYRING_USER: &str = "sign-in";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,25 +14,21 @@ pub struct Settings {
     pub language: String,
     /// Two-letter country for store prices.
     pub country: String,
-    /// Runs Windows games on other systems, for example `wine`.
-    pub runner: String,
     pub theme: Theme,
     /// Smallest width of a cover in the library.
     pub cover_width: u32,
     pub status: Status,
     /// Bytes per second, or 0 for no limit.
     pub speed_limit: u64,
+    /// Sync cloud saves before and after playing.
+    pub sync_saves: bool,
     pub favourites: BTreeSet<u32>,
     pub hidden: BTreeSet<u32>,
     /// The player's own groups of games.
     pub collections: BTreeMap<String, BTreeSet<u32>>,
-    /// Chosen branch by app id, where it isn't the public one.
-    pub branches: BTreeMap<u32, String>,
-    /// Compatibility command by app id, where it differs from `runner`.
-    pub runners: BTreeMap<u32, String>,
     /// Programs from outside Steam.
     pub shortcuts: BTreeMap<u32, Shortcut>,
-    /// Extra launch arguments by app id.
+    /// Extra arguments for programs from outside Steam.
     pub arguments: BTreeMap<u32, String>,
 }
 
@@ -47,8 +38,6 @@ pub struct Settings {
 pub enum Status {
     #[default]
     Online,
-    Away,
-    Invisible,
     Offline,
 }
 
@@ -70,21 +59,20 @@ pub enum Theme {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            library: dirs::data_dir()
+            library: dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
+                .join("Games")
                 .join("Kettle"),
             language: "english".into(),
             country: "US".into(),
-            runner: String::new(),
             theme: Theme::Dark,
             cover_width: 138,
             status: Status::Online,
             speed_limit: 0,
+            sync_saves: true,
             favourites: BTreeSet::new(),
             hidden: BTreeSet::new(),
             collections: BTreeMap::new(),
-            branches: BTreeMap::new(),
-            runners: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             arguments: BTreeMap::new(),
         }
@@ -99,14 +87,6 @@ fn settings_path() -> Result<PathBuf> {
 }
 
 impl Settings {
-    pub fn branch(&self, app: u32) -> &str {
-        self.branches.get(&app).map_or(PUBLIC, String::as_str)
-    }
-
-    pub fn runner_for(&self, app: u32) -> &str {
-        self.runners.get(&app).unwrap_or(&self.runner).trim()
-    }
-
     /// Add a program from outside Steam and return its id. These ids have the
     /// top bit set, which no Steam app does.
     pub fn add_shortcut(&mut self, name: &str, program: PathBuf) -> u32 {
@@ -128,29 +108,6 @@ impl Settings {
 
     pub fn save(&self) -> Result<()> {
         write_atomically(&settings_path()?, &serde_json::to_vec_pretty(self)?)
-    }
-}
-
-fn entry() -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)?)
-}
-
-pub fn load_credentials() -> Option<Credentials> {
-    serde_json::from_slice(&entry().ok()?.get_secret().ok()?).ok()
-}
-
-/// Fails if the system has no password store. The token is never written to a
-/// plain file instead.
-pub fn save_credentials(credentials: &Credentials) -> Result<()> {
-    entry()?
-        .set_secret(&serde_json::to_vec(credentials)?)
-        .context("couldn't save the sign-in to the system's password store")
-}
-
-pub fn forget_credentials() -> Result<()> {
-    match entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(error.into()),
     }
 }
 

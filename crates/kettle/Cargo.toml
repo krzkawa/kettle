@@ -10,15 +10,29 @@ license.workspace = true
 kettle-core.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
-futures-util.workspace = true
 futures-executor = "0.3"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 qrcode.workspace = true
-eframe = "0.38"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11",
+] }
+serde_json.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 open = "5"
 rfd = "0.15"
 dirs = "6"
 sha1 = "0.10"
 hex = "0.4"
+
+# Linux would need the whole WebKitGTK stack installed, so links open in the
+# user's own browser there.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+wry = "0.58"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }

@@ -1,6 +1,6 @@
 [package]
 name = "kettle-core"
-description = "Steam sign-in, library, downloads, friends and launching for Kettle"
+description = "What Kettle does behind its interface"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,43 +9,20 @@ license.workspace = true
 [dependencies]
 steam-vent = "0.5"
 steam-vent-proto-steam = "0.5.2"
-steam-vent-proto-common = "0.5.1"
 protobuf = "=3.5.1"
-steamid-ng = "3"
 reqwest = { version = "0.13", features = ["json", "query", "form"] }
 anyhow.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-sha1 = "0.10"
+sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
-num-bigint-dig = "0.8"
-rsa = "0.9"
-rand = "0.8"
-lzma-rs = { version = "0.3", features = ["raw_decoder"] }
-zstd = "0.13"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 dirs = "6"
-fs4 = "0.13"
 plist = "1"
-unicode-normalization = "0.1"
-
-[target.'cfg(windows)'.dependencies]
-winreg = "0.55"
-keyring = { version = "3", features = ["windows-native"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3"

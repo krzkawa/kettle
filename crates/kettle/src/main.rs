@@ -2,6 +2,8 @@
 
 mod app;
 mod backend;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod browser;
 mod demo;
 mod images;
 mod pages;
@@ -20,7 +22,8 @@ Usage: kettle [options]
   --page NAME          Open this page first. With --demo: library, game, store,
                        product, profile, friends, downloads, settings or
                        sign-in. Otherwise: store,
-                       or app:ID for a store page
+                       app:ID for a store page, or web:LINK for a page on
+                       Steam's site
   --theme light|dark   Override the theme
   --size WxH           Set the window size
   --screenshot FILE    Save a PNG of the window and quit

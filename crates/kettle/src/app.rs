@@ -1,5 +1,7 @@
 use crate::Options;
-use crate::backend::{Backend, Command, Connection, DownloadResult, SignInStep, Update};
+use crate::backend::{Backend, Command, Connection, DownloadResult, EngineState, Progress, Update};
+#[cfg(any(target_os = "macos", windows))]
+use crate::browser::{self, Browser};
 use crate::demo;
 use crate::images::Images;
 use crate::pages::{
@@ -12,18 +14,14 @@ use eframe::egui::{
     self, Align, Align2, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modal, Panel,
     RichText, Role, ScrollArea, Sense, Stroke, ThemePreference, Ui, WidgetInfo, pos2, vec2,
 };
-use kettle_core::community::{
-    self, Achievement, CloudFile, FriendsWhoPlay, Group, GroupMessage, WorkshopItem,
-};
-use kettle_core::content::install::{Progress, Snapshot};
-use kettle_core::library::{Installed, SteamInstall};
-use kettle_core::session::{ChatMessage, Event, Persona, Presence};
+use kettle_core::appinfo::PUBLIC;
+use kettle_core::steam::{Achievement, ChatMessage, CloudFile, Persona, Presence, WorkshopItem};
 use kettle_core::storage::{Status, Theme};
 use kettle_core::store::{News, Section, StoreItem};
 use kettle_core::{AppInfo, Os, Settings};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +37,8 @@ pub enum Page {
     Downloads,
     Settings,
     SignIn,
+    /// A page on Steam's site.
+    Web,
 }
 
 #[derive(Default)]
@@ -48,40 +48,44 @@ pub struct Game {
     pub owned: bool,
     pub minutes_played: u32,
     pub last_played: u32,
-    pub ours: Option<Installed>,
-    pub steam: Option<SteamInstall>,
+    pub installed: Option<Install>,
     pub update_available: bool,
     /// Added by the player from outside Steam.
     pub shortcut: bool,
 }
 
+/// Where a game is and which version.
+pub struct Install {
+    pub folder: PathBuf,
+    pub branch: String,
+}
+
 impl Game {
     pub fn installed(&self) -> bool {
-        self.shortcut || self.steam.is_some() || self.ours.as_ref().is_some_and(|o| o.complete)
+        self.shortcut || self.installed.is_some()
     }
 }
 
 pub struct Download {
     pub app: u32,
     pub name: String,
-    pub progress: Arc<Progress>,
+    pub progress: Progress,
     pub state: DownloadState,
     pub speed: Speed,
 }
 
 #[derive(PartialEq)]
 pub enum DownloadState {
-    Queued,
     Active,
     Paused,
     Finished,
     Failed(String),
 }
 
-/// Download speed, averaged so the number doesn't jump around.
+/// Download speed now and lately.
 #[derive(Default)]
 pub struct Speed {
-    pub last: Option<(Instant, u64)>,
+    pub last: Option<Instant>,
     pub bytes_per_second: f64,
     /// Recent readings for the graph, oldest first.
     pub history: VecDeque<f64>,
@@ -90,23 +94,17 @@ pub struct Speed {
 impl Speed {
     pub const READINGS: usize = 120;
 
-    fn sample(&mut self, now: Instant, received: u64) {
-        let Some((then, before)) = self.last else {
-            self.last = Some((now, received));
-            return;
-        };
-        let elapsed = now.duration_since(then).as_secs_f64();
-        if elapsed < 0.5 {
+    /// Aurelia works out the speed; this keeps a reading every half second.
+    fn sample(&mut self, now: Instant, bytes_per_second: f64) {
+        self.bytes_per_second = bytes_per_second;
+        if self
+            .last
+            .is_some_and(|l| now.duration_since(l) < Duration::from_millis(500))
+        {
             return;
         }
-        let current = received.saturating_sub(before) as f64 / elapsed;
-        self.bytes_per_second = if self.bytes_per_second == 0.0 {
-            current
-        } else {
-            self.bytes_per_second * 0.7 + current * 0.3
-        };
-        self.last = Some((now, received));
-        self.history.push_back(current);
+        self.last = Some(now);
+        self.history.push_back(bytes_per_second);
         if self.history.len() > Self::READINGS {
             self.history.pop_front();
         }
@@ -114,12 +112,12 @@ impl Speed {
 }
 
 impl Download {
-    pub fn snapshot(&self) -> Snapshot {
-        self.progress.snapshot()
+    pub fn busy(&self) -> bool {
+        self.state == DownloadState::Active
     }
 
-    pub fn busy(&self) -> bool {
-        matches!(self.state, DownloadState::Queued | DownloadState::Active)
+    pub fn fraction(&self) -> f32 {
+        self.progress.done as f32 / self.progress.total.max(1) as f32
     }
 }
 
@@ -133,26 +131,23 @@ pub struct Model {
     pub games_loaded: bool,
     pub store: HashMap<u32, StoreItem>,
     pub details: HashMap<u32, AppInfo>,
-    pub achievements: HashMap<u32, (u32, u32)>,
     pub sections: Option<Vec<Section>>,
     pub store_error: Option<String>,
     pub found: Option<(String, Vec<u32>)>,
     pub achievement_lists: HashMap<u32, Vec<Achievement>>,
-    pub who_plays: HashMap<u32, FriendsWhoPlay>,
     pub news: HashMap<u32, Vec<News>>,
     pub players: HashMap<u32, u32>,
     pub cloud: HashMap<u32, Vec<CloudFile>>,
-    pub workshop: HashMap<u32, Workshop>,
+    pub workshop: HashMap<u32, Vec<WorkshopItem>>,
+    /// The item being changed right now.
+    pub workshop_busy: Option<u64>,
+    pub engine: EngineState,
     pub wishlist: Option<Vec<u32>>,
     pub friends: HashMap<u64, Persona>,
-    /// People who aren't friends: us, group members and those asking.
-    pub others: HashMap<u64, Persona>,
-    pub requests: Vec<u64>,
-    pub nicknames: HashMap<u64, String>,
-    pub groups: Vec<Group>,
-    pub group_chats: HashMap<(u64, u64), Vec<GroupMessage>>,
+    /// People asking to be friends.
+    pub requests: HashMap<u64, Persona>,
     pub chats: HashMap<u64, Vec<ChatMessage>>,
-    pub unread: HashMap<u64, u32>,
+    chat_checked: Option<Instant>,
     pub downloads: Vec<Download>,
     pub running: Vec<u32>,
     pub notices: Vec<(String, Instant)>,
@@ -166,24 +161,14 @@ pub struct Model {
     pub images: Images,
 }
 
-#[derive(Default)]
-pub struct Workshop {
-    pub popular: Vec<WorkshopItem>,
-    pub subscribed: Vec<WorkshopItem>,
-}
-
 #[derive(PartialEq, Eq, Hash)]
 enum Request {
     Extras(u32),
     Workshop(u32),
     Wishlist,
-    Groups,
-    GroupHistory(u64, u64),
-    Person(u64),
     Details(u32),
     StoreItem(u32),
     StoreFront,
-    History(u64),
 }
 
 impl Model {
@@ -226,7 +211,7 @@ impl Model {
     }
 
     pub fn need_details(&mut self, app: u32) {
-        if self.online() && self.requested.insert(Request::Details(app)) {
+        if self.requested.insert(Request::Details(app)) {
             self.send(Command::AppDetails(app));
         }
         if !self.store.contains_key(&app) && self.requested.insert(Request::StoreItem(app)) {
@@ -266,18 +251,6 @@ impl Model {
         }
     }
 
-    pub fn need_groups(&mut self) {
-        if self.online() && self.requested.insert(Request::Groups) {
-            self.send(Command::Groups);
-        }
-    }
-
-    pub fn need_group_history(&mut self, group: u64, channel: u64) {
-        if self.online() && self.requested.insert(Request::GroupHistory(group, channel)) {
-            self.send(Command::GroupHistory { group, channel });
-        }
-    }
-
     pub fn need_store_front(&mut self) {
         if self.sections.is_none() && self.requested.insert(Request::StoreFront) {
             self.send(Command::StoreFront);
@@ -289,8 +262,14 @@ impl Model {
         self.requested.remove(&Request::StoreFront);
     }
 
+    /// Fetch a conversation, and look for new messages every few seconds while
+    /// it's open.
     pub fn need_history(&mut self, friend: u64) {
-        if self.online() && self.requested.insert(Request::History(friend)) {
+        const EVERY: Duration = Duration::from_secs(5);
+        let due = self.chat_checked.is_none_or(|c| c.elapsed() > EVERY);
+        if self.online() && (due || !self.chats.contains_key(&friend)) {
+            self.chats.entry(friend).or_default();
+            self.chat_checked = Some(Instant::now());
             self.send(Command::History(friend));
         }
     }
@@ -320,10 +299,9 @@ impl Model {
 
     /// Whether what's installed isn't what the player should have.
     pub fn needs_update(&self, app: u32) -> bool {
-        self.games.get(&app).is_some_and(|g| {
-            let ours = g.ours.as_ref().filter(|o| o.complete);
-            ours.is_some_and(|o| g.update_available || o.branch != self.settings.branch(app))
-        })
+        self.games
+            .get(&app)
+            .is_some_and(|g| g.installed.is_some() && g.update_available)
     }
 
     /// Keep the library in step with the programs in the settings.
@@ -357,7 +335,7 @@ impl Model {
 
     fn sign_out(&mut self) {
         self.games
-            .retain(|_, g| g.ours.is_some() || g.steam.is_some() || g.shortcut);
+            .retain(|_, g| g.installed.is_some() || g.shortcut);
         for game in self.games.values_mut() {
             game.owned = false;
             game.minutes_played = 0;
@@ -366,18 +344,10 @@ impl Model {
         self.games_loaded = false;
         self.friends.clear();
         self.chats.clear();
-        self.unread.clear();
-        self.achievements.clear();
         self.achievement_lists.clear();
-        self.who_plays.clear();
         self.cloud.clear();
         self.workshop.clear();
         self.wishlist = None;
-        self.others.clear();
-        self.requests.clear();
-        self.nicknames.clear();
-        self.groups.clear();
-        self.group_chats.clear();
         self.requested.clear();
         self.history.clear();
         self.properties = None;
@@ -387,7 +357,7 @@ impl Model {
         }
     }
 
-    pub fn apply(&mut self, update: Update, sign_in: &mut sign_in::Form, open_chat: Option<u64>) {
+    pub fn apply(&mut self, update: Update, sign_in: &mut sign_in::Form) {
         match update {
             Update::Connection(connection) => {
                 match &connection {
@@ -404,63 +374,37 @@ impl Model {
                 }
                 self.connection = connection;
             }
-            Update::SignIn(step) => match step {
-                SignInStep::Qr(link) => sign_in.show_qr(&link),
-                SignInStep::Guards(guards) => {
-                    sign_in.waiting = false;
-                    sign_in.error = None;
-                    sign_in.guards = guards;
-                }
-                SignInStep::Failed(error) => {
-                    sign_in.waiting = false;
-                    sign_in.error = Some(error);
-                }
-            },
+            Update::Engine(state) => self.engine = state,
+            Update::SignIn(step) => sign_in.advance(step),
             Update::Games(games) => {
                 self.games_loaded = true;
-                for owned in games {
-                    let game = self.game(owned.id, &owned.name);
-                    game.owned = true;
-                    game.minutes_played = owned.minutes_played;
-                    game.last_played = owned.last_played;
+                self.games.retain(|_, g| g.shortcut);
+                for found in games {
+                    let game = self.game(found.id, &found.name);
+                    game.owned = found.is_owned;
+                    game.minutes_played = found.playtime_forever_minutes.unwrap_or(0);
+                    game.last_played = found.last_played.unwrap_or(0);
+                    game.update_available = found.update_available;
+                    game.installed = found.is_installed.then(|| Install {
+                        folder: found.install_path.unwrap_or_default(),
+                        branch: match found.active_branch.as_str() {
+                            "" => PUBLIC.to_owned(),
+                            branch => branch.to_owned(),
+                        },
+                    });
                 }
             }
-            Update::Installed { ours, steam } => {
-                for game in self.games.values_mut() {
-                    game.ours = None;
-                    game.steam = None;
-                }
-                for installed in ours {
-                    let current = self
-                        .details
-                        .get(&installed.id)
-                        .is_some_and(|d| d.build_id == installed.build_id);
-                    let game = self.game(installed.id, &installed.name);
-                    if installed.complete && current {
-                        game.update_available = false;
-                    }
-                    game.ours = Some(installed);
-                }
-                for installed in steam {
-                    let game = self.game(installed.id, &installed.name);
-                    game.steam = Some(installed);
-                }
-                self.games
-                    .retain(|_, g| g.owned || g.ours.is_some() || g.steam.is_some() || g.shortcut);
-            }
-            Update::Outdated(app) => {
-                if let Some(game) = self.games.get_mut(&app) {
-                    game.update_available = true;
-                }
+            Update::Friends(people) => {
+                let (asking, friends) = people.into_iter().partition(|p| p.asking);
+                let by_id = |list: Vec<Persona>| list.into_iter().map(|p| (p.steam_id, p));
+                self.requests = by_id(asking).collect();
+                self.friends = by_id(friends).collect();
             }
             Update::Details { app, info } => {
                 self.details.insert(app, *info);
             }
-            Update::AchievementList { app, list } => {
+            Update::Achievements { app, list } => {
                 self.achievement_lists.insert(app, list);
-            }
-            Update::WhoPlays { app, friends } => {
-                self.who_plays.insert(app, friends);
             }
             Update::News { app, items } => {
                 self.news.insert(app, items);
@@ -472,75 +416,31 @@ impl Model {
                 self.cloud.insert(app, files);
             }
             Update::Wishlist(apps) => self.wishlist = Some(apps),
-            Update::Workshop {
-                app,
-                popular,
-                subscribed,
-            } => {
-                let workshop = Workshop {
-                    popular,
-                    subscribed,
-                };
-                self.workshop.insert(app, workshop);
+            Update::Workshop { app, items } => {
+                self.workshop.insert(app, items);
             }
-            Update::WorkshopChanged {
-                app,
-                item,
-                subscribed,
-            } => {
-                let Some(workshop) = self.workshop.get_mut(&app) else {
-                    return;
-                };
-                if !subscribed {
-                    workshop.subscribed.retain(|i| i.id != item);
-                } else if let Some(found) = workshop.popular.iter().find(|i| i.id == item) {
-                    workshop.subscribed.push(found.clone());
-                }
-            }
-            Update::Groups(groups) => self.groups = groups,
-            Update::GroupHistory {
-                group,
-                channel,
-                messages,
-            } => {
-                for message in &messages {
-                    self.need_person(message.sender);
-                }
-                let chat = self.group_chats.entry((group, channel)).or_default();
-                let newer = std::mem::replace(chat, messages);
-                for message in newer {
-                    if !chat.contains(&message) {
-                        chat.push(message);
-                    }
-                }
-            }
-            Update::Nicknames(names) => self.nicknames = names,
-            Update::Achievements {
-                app,
-                unlocked,
-                total,
-            } => {
-                self.achievements.insert(app, (unlocked, total));
-            }
+            Update::WorkshopBusy(item) => self.workshop_busy = item,
             Update::StoreItems(items) => self.store.extend(items.into_iter().map(|i| (i.id, i))),
             Update::StoreFront(sections) => self.sections = Some(sections),
             Update::StoreFailed(error) => self.store_error = Some(error),
             Update::SearchResults { term, apps } => self.found = Some((term, apps)),
-            Update::DownloadQueued {
-                app,
-                name,
-                progress,
-            } => {
+            Update::DownloadStarted(app) => {
+                let name = self.name_of(app);
                 self.downloads.retain(|d| d.app != app);
                 self.downloads.push(Download {
                     app,
                     name,
-                    progress,
-                    state: DownloadState::Queued,
+                    progress: Progress::default(),
+                    state: DownloadState::Active,
                     speed: Speed::default(),
                 });
             }
-            Update::DownloadStarted(app) => self.set_download(app, DownloadState::Active),
+            Update::Progress { app, progress } => {
+                if let Some(download) = self.downloads.iter_mut().find(|d| d.app == app) {
+                    download.speed.sample(Instant::now(), progress.speed);
+                    download.progress = progress;
+                }
+            }
             Update::DownloadEnded { app, result } => match result {
                 DownloadResult::Finished => {
                     if let Some(game) = self.games.get_mut(&app) {
@@ -555,13 +455,8 @@ impl Model {
                 }
             },
             Update::Running(running) => self.running = running,
-            Update::Social(event) => self.social(event, open_chat),
             Update::History { friend, messages } => {
-                let chat = self.chats.entry(friend).or_default();
-                let newer = std::mem::replace(chat, messages);
-                for message in newer {
-                    add_message(chat, message);
-                }
+                self.chats.insert(friend, messages);
             }
             Update::Notice(text) => self.notify(text),
         }
@@ -573,98 +468,12 @@ impl Model {
         }
     }
 
-    fn social(&mut self, event: Event, open_chat: Option<u64>) {
-        match event {
-            Event::Friends {
-                ids,
-                removed,
-                requests,
-                full,
-            } => {
-                if full {
-                    self.requests.clear();
-                    self.friends.retain(|id, _| ids.contains(id));
-                }
-                for id in ids {
-                    self.friends.entry(id).or_insert_with(|| Persona {
-                        steam_id: id,
-                        ..Persona::default()
-                    });
-                }
-                for id in removed {
-                    self.friends.remove(&id);
-                    self.requests.retain(|r| *r != id);
-                }
-                self.requests.retain(|r| !self.friends.contains_key(r));
-                for id in requests {
-                    if !self.requests.contains(&id) {
-                        self.requests.push(id);
-                    }
-                }
-            }
-            Event::Personas(personas) => {
-                for new in personas {
-                    let known = match self.friends.get_mut(&new.steam_id) {
-                        Some(friend) => friend,
-                        None => self.others.entry(new.steam_id).or_default(),
-                    };
-                    // Partial updates leave out what hasn't changed.
-                    *known = Persona {
-                        name: new.name.or(known.name.take()),
-                        avatar: new.avatar.or(known.avatar.take()),
-                        ..new
-                    };
-                }
-            }
-            Event::GroupMessage(message) => {
-                self.need_person(message.sender);
-                let key = (message.group, message.channel);
-                let chat = self.group_chats.entry(key).or_default();
-                if !chat.contains(&message) {
-                    chat.push(message);
-                }
-            }
-            Event::Message(message) => {
-                let friend = message.friend;
-                if !message.mine && open_chat != Some(friend) {
-                    *self.unread.entry(friend).or_default() += 1;
-                    let name = self.friend_name(friend);
-                    self.notify(format!("{name}: {}", message.text));
-                }
-                add_message(self.chats.entry(friend).or_default(), message);
-            }
-            Event::Disconnected(_) => {}
-        }
-    }
-
-    pub fn person(&self, id: u64) -> Option<&Persona> {
-        self.friends.get(&id).or_else(|| self.others.get(&id))
-    }
-
-    pub fn need_person(&mut self, id: u64) {
-        if self.person(id).is_none() && self.requested.insert(Request::Person(id)) {
-            self.send(Command::People(vec![id]));
-        }
-    }
-
     pub fn friend_name(&self, id: u64) -> String {
-        self.nicknames
+        self.friends
             .get(&id)
-            .cloned()
-            .or_else(|| self.person(id)?.name.clone())
+            .or_else(|| self.requests.get(&id))
+            .and_then(|p| p.name.clone())
             .unwrap_or_else(|| "Someone".into())
-    }
-}
-
-/// The same message can arrive from history, live, and as an echo.
-fn add_message(chat: &mut Vec<ChatMessage>, message: ChatMessage) {
-    let known = chat
-        .iter()
-        .rev()
-        .take(80)
-        .any(|m| community::same_message(m, &message));
-    if !known {
-        chat.push(message);
     }
 }
 
@@ -680,6 +489,7 @@ pub struct App {
     properties: properties::View,
     shortcut: Option<mpsc::Receiver<PathBuf>>,
     settings: settings::View,
+    web: Web,
     icon: egui::TextureHandle,
     options: Options,
     started: Instant,
@@ -703,21 +513,17 @@ impl App {
         let images = Images::new(ctx, backend.as_ref().map(|b| b.runtime().handle().clone()));
         let mut model = Model {
             page: Page::Library,
-            connection: Connection::Connecting {
-                account: String::new(),
-            },
+            connection: Connection::Connecting,
             settings,
             games: BTreeMap::new(),
             games_loaded: false,
             store: HashMap::new(),
             details: HashMap::new(),
-            achievements: HashMap::new(),
             sections: None,
             store_error: None,
             found: None,
             friends: HashMap::new(),
             chats: HashMap::new(),
-            unread: HashMap::new(),
             downloads: Vec::new(),
             running: Vec::new(),
             notices: Vec::new(),
@@ -726,17 +532,15 @@ impl App {
             new_collection: String::new(),
             history: Vec::new(),
             achievement_lists: HashMap::new(),
-            who_plays: HashMap::new(),
             news: HashMap::new(),
             players: HashMap::new(),
             cloud: HashMap::new(),
             workshop: HashMap::new(),
+            workshop_busy: None,
+            engine: EngineState::Ready,
             wishlist: None,
-            others: HashMap::new(),
-            requests: Vec::new(),
-            nicknames: HashMap::new(),
-            groups: Vec::new(),
-            group_chats: HashMap::new(),
+            requests: HashMap::new(),
+            chat_checked: None,
             requested: HashSet::new(),
             commands: Vec::new(),
             images,
@@ -755,6 +559,9 @@ impl App {
         if let Some(page) = options.page.as_deref().filter(|_| !options.demo) {
             let app = page.strip_prefix("app:").and_then(|id| id.parse().ok());
             model.page = app.map_or(Page::Store, Page::Product);
+            if let Some(link) = page.strip_prefix("web:") {
+                model.send(Command::Open(link.to_owned()));
+            }
         }
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?;
         let icon = egui::ColorImage::from_rgba_unmultiplied(
@@ -773,6 +580,7 @@ impl App {
             profile: profile::View::default(),
             properties: properties::View::default(),
             shortcut: None,
+            web: Web::default(),
             icon: ctx.load_texture("icon", icon, egui::TextureOptions::LINEAR),
             options,
             started: Instant::now(),
@@ -842,7 +650,7 @@ impl App {
                     }
                 });
                 if ui.button("Look for installed games").clicked() {
-                    model.send(Command::RefreshInstalled);
+                    model.send(Command::ReloadGames);
                 }
                 if ui.button("Open library folder").clicked() {
                     let folder = model.settings.library.to_string_lossy().into_owned();
@@ -873,7 +681,11 @@ impl App {
             }
             ui.add_space(6.0);
             for (page, label, inside) in [
-                (Page::Store, "Store", matches!(model.page, Page::Product(_))),
+                (
+                    Page::Store,
+                    "Store",
+                    matches!(model.page, Page::Product(_) | Page::Web),
+                ),
                 (
                     Page::Library,
                     "Library",
@@ -915,8 +727,7 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let unread: u32 = model.unread.values().sum();
-                let waiting = unread as usize + model.requests.len();
+                let waiting = model.requests.len();
                 if quiet_button(ui, "Friends & chat", waiting).clicked() {
                     model.go(Page::Friends);
                 }
@@ -925,7 +736,7 @@ impl App {
                         .downloads
                         .iter()
                         .find(|d| d.state == DownloadState::Active)
-                        .map(|d| (d.name.clone(), d.snapshot()));
+                        .map(|d| (d.name.clone(), d.progress.clone()));
                     let text = match &active {
                         Some((name, now)) => {
                             let percent = now.done * 100 / now.total.max(1);
@@ -989,7 +800,7 @@ impl App {
         let response = Modal::new(egui::Id::unique("uninstall")).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             widgets::subtitle(ui, &format!("Uninstall {name}?"));
-            ui.label("This deletes the files Kettle downloaded. Saves and mods in the game's folder are kept, and you can install it again at any time.");
+            ui.label("This deletes the game's folder. Saves kept in it go too, unless they're in Steam Cloud. You can install it again at any time.");
             ui.add_space(8.0);
             let mut close = false;
             ui.horizontal(|ui| {
@@ -1005,6 +816,59 @@ impl App {
             self.model.confirm_uninstall = None;
         }
     }
+
+    /// Send Steam's pages to the browser in the window, and put it away when
+    /// it isn't being looked at.
+    #[cfg(any(target_os = "macos", windows))]
+    fn manage_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let mut wanted = None;
+        self.model.commands.retain(|command| match command {
+            Command::Open(link) if browser::is_steam(link) => {
+                wanted = Some(link.clone());
+                false
+            }
+            _ => true,
+        });
+        if let Some(link) = wanted.filter(|_| self.backend.is_some()) {
+            let result = match &self.web.browser {
+                Some(open) => open.go(&link),
+                None => Browser::open(ctx, frame, &link).map(|b| self.web.browser = Some(b)),
+            };
+            match result {
+                Ok(()) => self.model.go(Page::Web),
+                // Fall back to the player's own browser.
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't open the browser");
+                    let _ = open::that_detached(link);
+                }
+            }
+        }
+        let shown = self.model.page == Page::Web;
+        let Some(open) = &mut self.web.browser else {
+            if shown {
+                self.model.back();
+            }
+            return;
+        };
+        let covered = egui::Popup::is_any_open(ctx) || self.model.confirm_uninstall.is_some();
+        open.set_visible(shown && !covered);
+        if shown {
+            self.web.left = None;
+            return;
+        }
+        let left = *self.web.left.get_or_insert_with(|| {
+            // Something may have been bought or added.
+            self.model.commands.push(Command::ReloadGames);
+            Instant::now()
+        });
+        match browser::KEEP.checked_sub(left.elapsed()) {
+            Some(rest) => ctx.request_repaint_after(rest),
+            None => self.web = Web::default(),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn manage_browser(&mut self, _: &egui::Context, _: &eframe::Frame) {}
 
     fn take_screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.options.screenshot.clone() else {
@@ -1112,6 +976,35 @@ fn quiet_button(ui: &mut Ui, label: &str, badge: usize) -> egui::Response {
     response
 }
 
+/// The browser, if one is open, and when the player last looked away from it.
+#[derive(Default)]
+struct Web {
+    #[cfg(any(target_os = "macos", windows))]
+    browser: Option<Browser>,
+    #[cfg(any(target_os = "macos", windows))]
+    left: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn web(ui: &mut Ui, model: &mut Model, web: &mut Web) {
+    match web.browser.as_mut().and_then(|b| b.show(ui)) {
+        Some(browser::Action::Close) => {
+            web.browser = None;
+            model.send(Command::ReloadGames);
+            model.back();
+        }
+        Some(browser::Action::OpenOutside(link)) => {
+            let _ = open::that_detached(link);
+        }
+        None => {}
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn web(_: &mut Ui, model: &mut Model, _: &mut Web) {
+    model.back();
+}
+
 /// Who's signed in, with a menu for everything about the account.
 fn account(ui: &mut Ui, model: &mut Model) {
     let p = palette(ui);
@@ -1137,12 +1030,9 @@ fn account(ui: &mut Ui, model: &mut Model) {
                 }
                 return;
             }
-            Connection::Connecting { account } => (account.clone(), "Connecting…".to_owned()),
-            Connection::Online { account, steam_id } => {
-                let name = model.person(*steam_id).and_then(|m| m.name.clone());
-                (name.unwrap_or_else(|| account.clone()), String::new())
-            }
-            Connection::Offline { account, .. } => (account.clone(), "Offline".to_owned()),
+            Connection::Connecting => (String::new(), "Connecting…"),
+            Connection::Online { name, .. } => (name.clone(), ""),
+            Connection::Offline(_) => (String::new(), "Offline"),
         };
         let label = if name.is_empty() { "Account" } else { &name };
         ui.menu_button(text(label), |ui| {
@@ -1154,12 +1044,7 @@ fn account(ui: &mut Ui, model: &mut Model) {
                 model.go(Page::Settings);
             }
             ui.separator();
-            for (status, label) in [
-                (Status::Online, "Online"),
-                (Status::Away, "Away"),
-                (Status::Invisible, "Invisible"),
-                (Status::Offline, "Offline"),
-            ] {
+            for (status, label) in [(Status::Online, "Online"), (Status::Offline, "Offline")] {
                 if ui.radio(model.settings.status == status, label).clicked() {
                     model.settings.status = status;
                     model.save_settings();
@@ -1181,7 +1066,13 @@ fn account(ui: &mut Ui, model: &mut Model) {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(backend) = &self.backend {
+            backend.finish();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.set_theme(
             self.options
@@ -1193,21 +1084,10 @@ impl eframe::App for App {
                 }),
         );
 
-        let open_chat = (self.model.page == Page::Friends)
-            .then_some(self.friends.open)
-            .flatten();
         while let Ok(update) = self.updates.try_recv() {
-            self.model.apply(update, &mut self.sign_in, open_chat);
+            self.model.apply(update, &mut self.sign_in);
         }
         self.model.images.collect(ctx.cumulative_frame_nr());
-        let now = Instant::now();
-        for download in &mut self.model.downloads {
-            if download.state == DownloadState::Active {
-                let received = download.progress.snapshot().received;
-                download.speed.sample(now, received);
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
-        }
 
         let p = palette(ui);
         Panel::top("menus")
@@ -1257,7 +1137,9 @@ impl eframe::App for App {
                 Page::Settings => self.settings.show(ui, model),
                 Page::Game(app) => game::show(ui, model, app),
                 Page::Profile => self.profile.show(ui, model),
+                Page::SignIn if model.engine != EngineState::Ready => sign_in::set_up(ui, model),
                 Page::SignIn => sign_in::show(ui, model, &mut self.sign_in),
+                Page::Web => web(ui, model, &mut self.web),
             }
         });
         self.properties.show(ui, &mut self.model);
@@ -1271,6 +1153,7 @@ impl eframe::App for App {
         {
             self.model.back();
         }
+        self.manage_browser(&ctx, frame);
         for command in self.model.commands.drain(..) {
             if let Some(backend) = &self.backend {
                 backend.send(command);
@@ -1309,32 +1192,13 @@ pub fn dot(ui: &Ui, x: f32, y: f32, presence: Presence) {
 mod tests {
     use super::*;
 
-    fn message(time: u32, ordinal: u32, text: &str) -> ChatMessage {
-        ChatMessage {
-            friend: 1,
-            mine: false,
-            text: text.into(),
-            time,
-            ordinal,
-        }
-    }
-
     #[test]
-    fn repeated_messages_show_once() {
-        let mut chat = vec![message(1, 0, "a"), message(1, 1, "a")];
-        add_message(&mut chat, message(1, 1, "a"));
-        add_message(&mut chat, message(2, 0, "a"));
-        assert_eq!(chat.len(), 3);
-    }
-
-    #[test]
-    fn speed_is_averaged() {
+    fn the_graph_gets_steady_readings() {
         let mut speed = Speed::default();
         let start = Instant::now();
-        speed.sample(start, 0);
-        speed.sample(start + Duration::from_secs(1), 1000);
-        assert_eq!(speed.bytes_per_second, 1000.0);
-        speed.sample(start + Duration::from_secs(2), 1000);
-        assert_eq!(speed.bytes_per_second, 700.0);
+        for tenth in 0..=20 {
+            speed.sample(start + Duration::from_millis(tenth * 100), 5.0);
+        }
+        assert_eq!(speed.history.len(), 5);
     }
 }

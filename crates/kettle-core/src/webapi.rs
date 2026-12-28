@@ -29,15 +29,6 @@ pub async fn get<R: Message>(http: &Client, method: &str, request: impl Message)
     .await
 }
 
-pub async fn post<R: Message>(http: &Client, method: &str, request: impl Message) -> Result<R> {
-    let encoded = BASE64_STANDARD.encode(request.write_to_bytes()?);
-    send(
-        http.post(format!("{API}/{method}/v1/"))
-            .form(&[("input_protobuf_encoded", encoded)]),
-    )
-    .await
-}
-
 async fn send<R: Message>(request: RequestBuilder) -> Result<R> {
     let response = request.send().await.map_err(reqwest::Error::without_url)?;
     let status = response.status();
