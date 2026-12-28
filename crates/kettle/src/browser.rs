@@ -82,6 +82,15 @@ mod embedded {
     impl Browser {
         pub fn open(ctx: &egui::Context, frame: &eframe::Frame, url: &str) -> Result<Self> {
             host(url).context("only secure pages can be opened here")?;
+            Self::build(ctx, frame, url)
+        }
+
+        /// An empty one, for clearing what earlier ones stored.
+        pub fn blank(ctx: &egui::Context, frame: &eframe::Frame) -> Result<Self> {
+            Self::build(ctx, frame, "about:blank")
+        }
+
+        fn build(ctx: &egui::Context, frame: &eframe::Frame, url: &str) -> Result<Self> {
             let status = Shared::default();
             lock(&status).url = url.to_owned();
             let mut context =

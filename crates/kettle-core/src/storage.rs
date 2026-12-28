@@ -22,6 +22,8 @@ pub struct Settings {
     pub speed_limit: u64,
     /// Sync cloud saves before and after playing.
     pub sync_saves: bool,
+    /// Signing out hasn't finished clearing the browser yet.
+    pub clear_browser: bool,
     pub favourites: BTreeSet<u32>,
     pub hidden: BTreeSet<u32>,
     /// The player's own groups of games.
@@ -70,6 +72,7 @@ impl Default for Settings {
             status: Status::Online,
             speed_limit: 0,
             sync_saves: true,
+            clear_browser: false,
             favourites: BTreeSet::new(),
             hidden: BTreeSet::new(),
             collections: BTreeMap::new(),

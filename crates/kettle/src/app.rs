@@ -822,39 +822,20 @@ impl App {
     /// it isn't being looked at.
     #[cfg(any(target_os = "macos", windows))]
     fn manage_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        // Signing out of Kettle signs out of Steam's site here as well. That
-        // needs a browser, so make a hidden one if none is open.
+        // Signing out of Kettle signs out of Steam's site here as well. It's
+        // noted in the settings until it's done, in case Kettle closes first.
         let signing_out = self
             .model
             .commands
             .iter()
             .any(|c| matches!(c, Command::SignOut));
-        if signing_out && self.backend.is_some() {
-            if self.web.browser.is_none() {
-                self.web.browser =
-                    Browser::open(ctx, frame, "https://store.steampowered.com/").ok();
+        if self.backend.is_some() {
+            if signing_out {
+                self.model.settings.clear_browser = true;
+                self.model.save_settings();
+                self.web.waiting = None;
             }
-            let result = self.web.browser.as_ref().map(Browser::forget);
-            if !matches!(result, Some(Ok(()))) {
-                self.model
-                    .notify("Couldn't clear the store browser. Sign out on Steam's site too.");
-            }
-            // Kept a little longer, out of sight, while the system clears it.
-            self.web.left = Some(Instant::now());
-            self.web.forget_again = Some(Instant::now() + Duration::from_secs(2));
-        }
-        // Once more when the last requests are over, since those can still set
-        // cookies.
-        if let Some(due) = self.web.forget_again {
-            match due.checked_duration_since(Instant::now()) {
-                Some(rest) => ctx.request_repaint_after(rest),
-                None => {
-                    self.web.forget_again = None;
-                    if let Some(open) = &self.web.browser {
-                        let _ = open.forget();
-                    }
-                }
-            }
+            self.clear_browser(ctx, frame);
         }
         let mut wanted = None;
         self.model.commands.retain(|command| match command {
@@ -864,9 +845,14 @@ impl App {
             }
             _ => true,
         });
-        if let Some(link) = wanted.filter(|_| self.backend.is_some()) {
-            self.web.forget_again = None;
+        if wanted.is_some() {
+            self.web.waiting = wanted.filter(|_| self.backend.is_some());
+        }
+        // Pages wait until everything from the last account is gone.
+        let ready = self.web.clearing.is_none();
+        if let Some(link) = self.web.waiting.take_if(|_| ready) {
             let result = match &self.web.browser {
+                _ if self.model.settings.clear_browser => Err(anyhow::anyhow!("not cleared")),
                 Some(open) => open.go(&link),
                 None => Browser::open(ctx, frame, &link).map(|b| self.web.browser = Some(b)),
             };
@@ -899,7 +885,57 @@ impl App {
         });
         match browser::KEEP.checked_sub(left.elapsed()) {
             Some(rest) => ctx.request_repaint_after(rest),
-            None => self.web = Web::default(),
+            None => {
+                self.web.browser = None;
+                self.web.left = None;
+            }
+        }
+    }
+
+    /// Clear what the browser stored, in a few passes: requests that were
+    /// already on their way can still set cookies after the first.
+    #[cfg(any(target_os = "macos", windows))]
+    fn clear_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        const PASSES: u8 = 3;
+        const APART: Duration = Duration::from_millis(1500);
+        if !self.model.settings.clear_browser || self.web.clear_failed {
+            return;
+        }
+        // A browser that was open is used up here and never shown again, since
+        // it remembers where it has been.
+        if let Some(mut old) = self.web.browser.take() {
+            old.set_visible(false);
+            self.web.clearing = Some(Clearing::with(old));
+        }
+        let clearing = match self.web.clearing.take() {
+            Some(clearing) => Ok(clearing),
+            None => Browser::blank(ctx, frame).map(Clearing::with),
+        };
+        let result = clearing.and_then(|mut clearing| {
+            let now = Instant::now();
+            if now >= clearing.next {
+                if clearing.passes == PASSES {
+                    return Ok(None);
+                }
+                clearing.browser.forget()?;
+                clearing.passes += 1;
+                clearing.next = now + APART;
+            }
+            ctx.request_repaint_after(clearing.next.saturating_duration_since(now));
+            Ok(Some(clearing))
+        });
+        match result {
+            Ok(Some(clearing)) => self.web.clearing = Some(clearing),
+            Ok(None) => {
+                self.model.settings.clear_browser = false;
+                self.model.save_settings();
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "couldn't clear the browser");
+                self.web.clear_failed = true;
+                self.model.notify("Couldn't clear the store browser, so Steam's pages open in your own browser until Kettle has restarted.");
+            }
         }
     }
 
@@ -1020,7 +1056,31 @@ struct Web {
     #[cfg(any(target_os = "macos", windows))]
     left: Option<Instant>,
     #[cfg(any(target_os = "macos", windows))]
-    forget_again: Option<Instant>,
+    clearing: Option<Clearing>,
+    #[cfg(any(target_os = "macos", windows))]
+    clear_failed: bool,
+    /// A page to open once clearing is done.
+    #[cfg(any(target_os = "macos", windows))]
+    waiting: Option<String>,
+}
+
+/// A browser on its way out, wiping what it and earlier ones stored.
+#[cfg(any(target_os = "macos", windows))]
+struct Clearing {
+    browser: Browser,
+    passes: u8,
+    next: Instant,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl Clearing {
+    fn with(browser: Browser) -> Self {
+        Clearing {
+            browser,
+            passes: 0,
+            next: Instant::now(),
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
