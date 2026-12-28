@@ -30,8 +30,21 @@ pub struct Settings {
     pub collections: BTreeMap<String, BTreeSet<u32>>,
     /// Programs from outside Steam.
     pub shortcuts: BTreeMap<u32, Shortcut>,
+    /// Whether a game uses the official Steam app. Missing means automatic.
+    pub steam_use: BTreeMap<u32, SteamUse>,
     /// Extra arguments for programs from outside Steam.
     pub arguments: BTreeMap<u32, String>,
+}
+
+/// How a game relates to the official Steam app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SteamUse {
+    /// Start without it, and offer it if that doesn't work.
+    #[default]
+    Automatic,
+    Always,
+    Never,
 }
 
 /// How the player appears to friends.
@@ -77,6 +90,7 @@ impl Default for Settings {
             hidden: BTreeSet::new(),
             collections: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
+            steam_use: BTreeMap::new(),
             arguments: BTreeMap::new(),
         }
     }
@@ -90,6 +104,18 @@ fn settings_path() -> Result<PathBuf> {
 }
 
 impl Settings {
+    pub fn steam_use(&self, app: u32) -> SteamUse {
+        self.steam_use.get(&app).copied().unwrap_or_default()
+    }
+
+    pub fn set_steam_use(&mut self, app: u32, choice: SteamUse) {
+        if choice == SteamUse::Automatic {
+            self.steam_use.remove(&app);
+        } else {
+            self.steam_use.insert(app, choice);
+        }
+    }
+
     /// Add a program from outside Steam and return its id. These ids have the
     /// top bit set, which no Steam app does.
     pub fn add_shortcut(&mut self, name: &str, program: PathBuf) -> u32 {

@@ -5,6 +5,7 @@ pub mod appinfo;
 pub mod engine;
 pub mod kv;
 pub mod launch;
+pub mod official;
 mod paths;
 mod platform;
 pub mod session;
@@ -15,6 +16,7 @@ mod webapi;
 
 pub use appinfo::AppInfo;
 pub use engine::Engine;
+pub use official::OfficialSteam;
 pub use platform::Os;
 pub use session::Session;
 pub use storage::Settings;

@@ -3,8 +3,9 @@
 use crate::app::Model;
 use crate::backend::Command;
 use crate::widgets::{self, muted, primary, secondary};
-use eframe::egui::{ComboBox, Id, Modal, TextEdit, Ui};
+use eframe::egui::{ComboBox, TextEdit, Ui};
 use kettle_core::appinfo::PUBLIC;
+use kettle_core::storage::SteamUse;
 
 #[derive(Default)]
 pub struct View {
@@ -14,6 +15,7 @@ pub struct View {
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Tab {
     #[default]
+    General,
     Updates,
     Files,
 }
@@ -27,7 +29,7 @@ impl View {
         if !shortcut {
             model.need_details(app);
         }
-        let response = Modal::new(Id::unique("properties")).show(ui.ctx(), |ui| {
+        let response = widgets::dialog(ui, "properties").show(ui.ctx(), |ui| {
             ui.set_width(500.0);
             ui.set_min_height(300.0);
             widgets::title(ui, &model.name_of(app));
@@ -35,12 +37,14 @@ impl View {
                 self.program(ui, model, app);
             } else {
                 let tabs = [
+                    (Tab::General, "General"),
                     (Tab::Updates, "Updates and betas"),
                     (Tab::Files, "Installed files"),
                 ];
                 widgets::choices(ui, &mut self.tab, &tabs);
                 ui.add_space(10.0);
                 match self.tab {
+                    Tab::General => general(ui, model, app),
                     Tab::Updates => updates(ui, model, app),
                     Tab::Files => files(ui, model, app),
                 }
@@ -105,6 +109,30 @@ fn edit_entry(
             map.insert(app, text);
         }
     }
+}
+
+fn general(ui: &mut Ui, model: &mut Model, app: u32) {
+    ui.label("Official Steam app");
+    let mut choice = model.settings.steam_use(app);
+    let options = [
+        (SteamUse::Automatic, "Automatic"),
+        (SteamUse::Always, "Always use it"),
+        (SteamUse::Never, "Never use it"),
+    ];
+    widgets::choices(ui, &mut choice, &options);
+    model.settings.set_steam_use(app, choice);
+    muted(
+        ui,
+        match choice {
+            SteamUse::Automatic => {
+                "Starts the game without it, and offers it if the game closes straight away."
+            }
+            SteamUse::Always => {
+                "Opens Steam quietly before the game and closes it about 20 seconds after you stop playing. If Steam was already open, it stays open."
+            }
+            SteamUse::Never => "Starts the game without it and doesn't ask.",
+        },
+    );
 }
 
 fn updates(ui: &mut Ui, model: &mut Model, app: u32) {

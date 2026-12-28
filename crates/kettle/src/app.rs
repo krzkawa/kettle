@@ -11,12 +11,12 @@ use crate::theme::{self, PAGE_MARGIN, palette, strong};
 use crate::widgets::{self, focus_ring};
 use anyhow::Result;
 use eframe::egui::{
-    self, Align, Align2, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modal, Panel,
-    RichText, Role, ScrollArea, Sense, Stroke, ThemePreference, Ui, WidgetInfo, pos2, vec2,
+    self, Align, Align2, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Panel, RichText,
+    Role, ScrollArea, Sense, Stroke, ThemePreference, Ui, WidgetInfo, pos2, vec2,
 };
 use kettle_core::appinfo::PUBLIC;
 use kettle_core::steam::{Achievement, ChatMessage, CloudFile, Persona, Presence, WorkshopItem};
-use kettle_core::storage::{Status, Theme};
+use kettle_core::storage::{Status, SteamUse, Theme};
 use kettle_core::store::{News, Section, StoreItem};
 use kettle_core::{AppInfo, Os, Settings};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -153,6 +153,8 @@ pub struct Model {
     pub running: Vec<u32>,
     pub notices: Vec<(String, Instant)>,
     pub confirm_uninstall: Option<u32>,
+    /// A game that may need the official Steam app, and whether it's installed.
+    pub offer_steam: Option<(u32, bool)>,
     /// The game whose properties window is open.
     pub properties: Option<u32>,
     pub new_collection: String,
@@ -456,6 +458,7 @@ impl Model {
                 }
             },
             Update::Running(running) => self.running = running,
+            Update::OfferSteam { app, installed } => self.offer_steam = Some((app, installed)),
             Update::History { friend, messages } => {
                 self.chats.insert(friend, messages);
             }
@@ -529,6 +532,7 @@ impl App {
             running: Vec::new(),
             notices: Vec::new(),
             confirm_uninstall: None,
+            offer_steam: None,
             properties: None,
             new_collection: String::new(),
             history: Vec::new(),
@@ -793,12 +797,56 @@ impl App {
         }
     }
 
+    /// Shown when a game closes almost as soon as it starts.
+    fn offer_steam(&mut self, ui: &mut Ui) {
+        let Some((app, installed)) = self.model.offer_steam else {
+            return;
+        };
+        let name = self.model.name_of(app);
+        let response = widgets::dialog(ui, "offer steam").show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            widgets::subtitle(ui, &format!("Did {name} start?"));
+            ui.label("It closed after a few seconds. Some games only run with the official Steam app open.");
+            if installed {
+                ui.label("Kettle can open Steam quietly for this game and close it again afterwards. The first time, Steam may ask you to sign in.");
+            } else {
+                ui.label("It isn't installed on this computer. Install it, sign in there once, then restart Kettle and try again.");
+            }
+            ui.add_space(8.0);
+            let mut close = false;
+            ui.horizontal_wrapped(|ui| {
+                if installed {
+                    if widgets::primary(ui, "Use Steam and play").clicked() {
+                        self.model.settings.set_steam_use(app, SteamUse::Always);
+                        self.model.save_settings();
+                        self.model.send(Command::Play(app));
+                        close = true;
+                    }
+                } else if widgets::primary(ui, "Get Steam").clicked() {
+                    let page = "https://store.steampowered.com/about/";
+                    self.model.send(Command::OpenOutside(page.into()));
+                    close = true;
+                }
+                close |= widgets::secondary(ui, "Not now").clicked();
+                if widgets::secondary(ui, "Don't ask for this game").clicked() {
+                    self.model.settings.set_steam_use(app, SteamUse::Never);
+                    self.model.save_settings();
+                    close = true;
+                }
+            });
+            close
+        });
+        if response.inner || response.should_close() {
+            self.model.offer_steam = None;
+        }
+    }
+
     fn confirm(&mut self, ui: &mut Ui) {
         let Some(app) = self.model.confirm_uninstall else {
             return;
         };
         let name = self.model.name_of(app);
-        let response = Modal::new(egui::Id::unique("uninstall")).show(ui.ctx(), |ui| {
+        let response = widgets::dialog(ui, "uninstall").show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             widgets::subtitle(ui, &format!("Uninstall {name}?"));
             ui.label("This deletes the game's folder. Saves kept in it go too, unless they're in Steam Cloud. You can install it again at any time.");
@@ -872,7 +920,9 @@ impl App {
             }
             return;
         };
-        let covered = egui::Popup::is_any_open(ctx) || self.model.confirm_uninstall.is_some();
+        let covered = egui::Popup::is_any_open(ctx)
+            || self.model.confirm_uninstall.is_some()
+            || self.model.offer_steam.is_some();
         open.set_visible(shown && !covered);
         if shown {
             self.web.left = None;
@@ -1242,6 +1292,7 @@ impl eframe::App for App {
         });
         self.properties.show(ui, &mut self.model);
         self.confirm(ui);
+        self.offer_steam(ui);
         self.notices(ui);
 
         if self.model.confirm_uninstall.is_none()

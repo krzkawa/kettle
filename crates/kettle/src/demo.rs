@@ -243,6 +243,12 @@ pub fn fill(
 
     chat.open = Some(1);
     form.show_qr("https://example.com/this-is-only-a-demo");
+    if page == Some("offer") {
+        model.offer_steam = Some((id(0), true));
+    }
+    if page == Some("properties") {
+        model.properties = Some(id(0));
+    }
     model.page = match page {
         Some("game") => Page::Game(id(0)),
         Some("store") => Page::Store,

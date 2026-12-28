@@ -62,6 +62,11 @@ pub fn choices<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, options: &[(T,
     });
 }
 
+/// A window over everything else, with room around its contents.
+pub fn dialog(ui: &Ui, name: &str) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(name)).frame(egui::Frame::popup(ui.style()).inner_margin(20))
+}
+
 /// Centred words for a screen with nothing on it.
 pub fn empty(ui: &mut Ui, heading: &str, body: &str) {
     ui.add_space((ui.available_height() * 0.28).max(24.0));

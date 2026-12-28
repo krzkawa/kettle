@@ -7,9 +7,9 @@ use anyhow::{Context as _, Result, bail};
 use eframe::egui;
 use kettle_core::engine::failure_kind;
 use kettle_core::steam::{Achievement, ChatMessage, CloudFile, Game, Persona, WorkshopItem};
-use kettle_core::storage::Status;
+use kettle_core::storage::{Status, SteamUse};
 use kettle_core::store::{self, News, Section, StoreItem};
-use kettle_core::{AppInfo, Engine, Os, Session, Settings, http_client, launch};
+use kettle_core::{AppInfo, Engine, OfficialSteam, Os, Session, Settings, http_client, launch};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -83,6 +83,8 @@ pub enum Command {
     AddFriend(String),
     RemoveFriend(u64),
     Open(String),
+    /// Always in the player's own browser, for pages with something to download.
+    OpenOutside(String),
 }
 
 pub enum Update {
@@ -134,6 +136,11 @@ pub enum Update {
         result: DownloadResult,
     },
     Running(Vec<u32>),
+    /// A game closed almost at once, and may need the official Steam app.
+    OfferSteam {
+        app: u32,
+        installed: bool,
+    },
     History {
         friend: u64,
         messages: Vec<ChatMessage>,
@@ -205,6 +212,7 @@ impl Backend {
             sender,
             http: http_client(),
             engine: Engine::standard(),
+            steam: OfficialSteam::find(),
             details: tokio::sync::Mutex::default(),
             settings_file: Mutex::new(()),
             state: Mutex::new(State {
@@ -243,16 +251,22 @@ impl Backend {
         &self.runtime
     }
 
-    /// Let go of the Steam session when the window closes, unless a game or
-    /// download still needs it.
+    /// Let go of Steam when the window closes, unless a game or download still
+    /// needs it.
     pub fn finish(&self) {
-        let busy = {
+        let (playing, downloading) = {
             let state = self.worker.state();
-            !state.running.is_empty() || !state.downloads.is_empty()
+            (!state.running.is_empty(), !state.downloads.is_empty())
         };
-        if !busy && self.worker.engine.is_set_up() {
-            self.runtime.block_on(self.worker.engine.stop());
+        if playing {
+            return;
         }
+        self.runtime.block_on(async {
+            self.worker.steam.close().await;
+            if !downloading && self.worker.engine.is_set_up() {
+                self.worker.engine.stop().await;
+            }
+        });
     }
 }
 
@@ -272,6 +286,7 @@ struct Worker {
     sender: mpsc::Sender<Update>,
     http: kettle_core::HttpClient,
     engine: Engine,
+    steam: OfficialSteam,
     /// An anonymous connection for public app details, opened when needed.
     details: tokio::sync::Mutex<Option<Session>>,
     settings_file: Mutex<()>,
@@ -497,7 +512,7 @@ impl Worker {
                     .await?;
                 self.update(Update::Friends(self.engine.friends().await?));
             }
-            Command::Open(link) => open::that_detached(link)?,
+            Command::Open(link) | Command::OpenOutside(link) => open::that_detached(link)?,
         }
         Ok(())
     }
@@ -736,23 +751,55 @@ impl Worker {
             let child = launch::start_shortcut(&shortcut.program, extra)?;
             return self.follow_program(app, &shortcut.name, child).await;
         }
+        let choice = settings.steam_use(app);
+        let with_steam = choice == SteamUse::Always;
         self.set_running(app, true);
-        let (_open, input) = unbounded_channel();
-        // Aurelia's command lasts as long as the game does.
-        let result = self
-            .engine
-            .follow(&["play", &app.to_string()], &[], input, |event| {
-                if event["event"] == "message"
-                    && let Some(text) = event["message"].as_str()
-                {
-                    self.update(Update::Notice(text.to_owned()));
-                }
-            })
-            .await;
+        if with_steam && let Err(error) = self.steam.need().await {
+            self.set_running(app, false);
+            return Err(error);
+        }
+        let started = Instant::now();
+        let result = self.play_with_aurelia(app, with_steam).await;
         self.set_running(app, false);
+        if with_steam {
+            // Closes a while later, so don't hold up the rest.
+            let steam = self.steam.clone();
+            tokio::spawn(async move { steam.done().await });
+        }
+        // A game that needs Steam usually gives up within seconds.
+        let quick = started.elapsed() < Duration::from_secs(20);
+        let refused = result.as_ref().err().and_then(failure_kind);
+        let account = matches!(
+            refused,
+            Some("access_denied" | "auth_required" | "login_expired" | "offline")
+        );
+        if choice == SteamUse::Automatic && quick && !account {
+            self.update(Update::OfferSteam {
+                app,
+                installed: self.steam.is_installed(),
+            });
+        }
         result.context("Couldn't play that game")?;
         // Playtime has changed.
         self.load_games().await
+    }
+
+    /// Aurelia's command lasts as long as the game does.
+    async fn play_with_aurelia(&self, app: u32, with_steam: bool) -> Result<Value> {
+        let id = app.to_string();
+        let mut arguments = vec!["play", &id];
+        if with_steam {
+            arguments.push("--steam");
+        }
+        let (_open, input) = unbounded_channel();
+        let events = |event: Value| {
+            if event["event"] == "message"
+                && let Some(text) = event["message"].as_str()
+            {
+                self.update(Update::Notice(text.to_owned()));
+            }
+        };
+        self.engine.follow(&arguments, &[], input, events).await
     }
 
     async fn follow_program(&self, app: u32, name: &str, mut child: Child) -> Result<()> {
