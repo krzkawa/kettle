@@ -5,6 +5,7 @@
 //! belongs to the player.
 
 use anyhow::{Context, Result, bail};
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
